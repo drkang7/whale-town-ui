@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "enabled": true,
+  "landmarksByOwner": {
+    "霓猫公爵": {
+      "label": "霓猫公爵府",
+      "subtitle": "暗夜星海 · 极北御园公爵府",
+      "image": "custom-assets/duke-palace.png",
+      "fallbackSprite": "dukePalace",
+      "targetWidth": 116,
+      "scale": 1.0,
+      "anchorYOffset": 2,
+      "chromaKey": "auto",
+      "previewBlock": "3,0",
+      "previewGrid": "A:3,0:9,9",
+      "siteId": "rcl_2f514703a3",
+      "glowColor": "215,155,255"
+    }
+  },
+  "grids": {
+    "A:3,0:9,9": {
+      "label": "霓猫公爵府",
+      "subtitle": "极北丰产果园 · 黄金格位 A:3,0:9,9",
+      "owner": "霓猫公爵",
+      "siteId": "rcl_2f514703a3",
+      "image": "custom-assets/duke-palace.png",
+      "fallbackSprite": "dukePalace",
+      "targetWidth": 116,
+      "scale": 1.0,
+      "anchorYOffset": 2,
+      "chromaKey": "auto",
+      "previewOnlyUntilBuilt": true,
+      "glowColor": "215,155,255"
+    }
+  },
+  "blocks": {},
+  "residents": {
+    "霓猫公爵": {
+      "label": "霓猫公爵 · 暗夜星海",
+      "style": "duke_royal",
+      "cloakColor": "#4f2878",
+      "trimColor": "#f4c53c",
+      "hairColor": "#ebe3f8",
+      "crown": true,
+      "catEars": true,
+      "glowColor": "215,155,255"
+    }
+  },
+  "buildingTypes": {}
+}

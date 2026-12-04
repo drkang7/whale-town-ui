@@ -30,7 +30,7 @@ const DEFAULT_MANIFEST = {
   grids: {
     'A:3,0:9,9': {
       label: '霓猫公爵府',
-      subtitle: '极北丰产果园 · 黄金格位 A:3,0:9,9',
+      subtitle: '极北丰产果园 · 社区定制地标示范 (A:3,0:9,9)',
       owner: '霓猫公爵',
       siteId: 'rcl_2f514703a3',
       image: 'custom-assets/duke-palace.png',
@@ -39,7 +39,7 @@ const DEFAULT_MANIFEST = {
       scale: 1.0,
       anchorYOffset: 2,
       chromaKey: 'auto',
-      previewOnlyUntilBuilt: true,
+      showAsShowcase: true,
       glowColor: '215,155,255',
     },
   },
@@ -69,7 +69,7 @@ function emptyRules() {
 }
 
 function loadPrefs() {
-  const def = { enabled: true, previewDuke: false, userRules: emptyRules() };
+  const def = { enabled: true, showShowcase: true, userRules: emptyRules() };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return def;
@@ -81,9 +81,12 @@ function loadPrefs() {
         userRules[cat] = { ...parsed.userRules[cat] };
       }
     }
+    const showShowcase = parsed.showShowcase !== undefined
+      ? !!parsed.showShowcase
+      : (parsed.previewDuke !== undefined ? !!parsed.previewDuke : true);
     return {
       enabled: parsed.enabled !== false,
-      previewDuke: !!parsed.previewDuke,
+      showShowcase,
       userRules,
     };
   } catch {
@@ -241,6 +244,7 @@ function cacheKeyForRule(rule) {
 function requestRuleImage(rule) {
   const src = sanitizeImageSrc(rule?.image);
   if (!src) return null;
+  if (CONFIG.mode === 'toy' && !src.startsWith('data:')) return null;
   const key = cacheKeyForRule(rule);
   const hit = imageCache.get(key);
   if (hit) return hit.status === 'ok' ? hit.spr : null;
@@ -287,14 +291,30 @@ export function setCustomAssetsEnabled(on) {
   notify();
 }
 
-export function isPreviewDukeEnabled() {
-  return !!prefs.previewDuke;
+export function isShowcaseVisible() {
+  return !!prefs.showShowcase;
 }
 
-export function setPreviewDukeEnabled(on) {
-  prefs.previewDuke = !!on;
+export function setShowcaseVisible(on) {
+  prefs.showShowcase = !!on;
   savePrefs();
   notify();
+}
+
+export const isPreviewDukeEnabled = isShowcaseVisible;
+export const setPreviewDukeEnabled = setShowcaseVisible;
+
+export function getShowcaseGridEntries() {
+  if (!prefs.enabled || !prefs.showShowcase) return [];
+  const m = getEffectiveManifest();
+  const out = [];
+  for (const [gridId, rule] of Object.entries(m.grids || {})) {
+    if (!rule || (!rule.showAsShowcase && !rule._user)) continue;
+    const parsed = parseGridId(gridId);
+    if (!parsed) continue;
+    out.push({ gridId, ...parsed, rule });
+  }
+  return out;
 }
 
 export function resolveRuleSprite(rule) {

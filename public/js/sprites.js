@@ -787,18 +787,18 @@ function drawHat(g, L, ox, oy, view) {
   if (L.hat === 3) { r(c, 2, 1, 10, 2); r(d, 2, 2, 10, 1); if (view !== 'front') r(c, 1, 3, 1, 3); }
   if (L.hat === 4) { r(c, 2, -2, 10, 5); r(d, 2, 2, 10, 1); r('#f6f1e6', 6, -3, 2, 1); }
   if (L.hat === 5) {
-    // Royal neon cat-ears + golden duke crown
+    // Royal neon cat-ears + golden duke crown (kept within oy-2 so walking bob never clips outline)
     if (L.catEars) {
       if (view === 'side') {
-        r('#3a205c', 4, -3, 3, 3); r('#c58cff', 5, -2, 1, 2);
+        r('#3a205c', 4, -2, 3, 3); r('#c58cff', 5, -1, 1, 2);
       } else {
-        r('#3a205c', 1, -3, 3, 4); r('#c58cff', 2, -2, 1, 2);
-        r('#3a205c', 10, -3, 3, 4); r('#c58cff', 11, -2, 1, 2);
+        r('#3a205c', 1, -2, 3, 3); r('#c58cff', 2, -1, 1, 2);
+        r('#3a205c', 10, -2, 3, 3); r('#c58cff', 11, -1, 1, 2);
       }
     }
     if (L.crown) {
       r(d, 4, 0, 6, 1); r(c, 4, -1, 6, 1);
-      r(c, 4, -2, 1, 1); r('#fff0a8', 6, -3, 2, 2); r(c, 9, -2, 1, 1);
+      r(c, 4, -2, 1, 1); r('#fff0a8', 6, -2, 2, 1); r(c, 9, -2, 1, 1);
       r('#66e3ff', 6, -1, 2, 1);
     }
   }

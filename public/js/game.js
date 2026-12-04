@@ -11,8 +11,8 @@ import {
   resolveBuildingSprite,
   getBlockDecorations,
   isCustomAssetsEnabled,
-  isPreviewDukeEnabled,
-  getDukePalaceRule,
+  isShowcaseVisible,
+  getShowcaseGridEntries,
   parseGridId,
   onAssetsChange,
 } from './assets.js';
@@ -430,8 +430,8 @@ export class Game {
             const rem = Object.entries(d.remaining).filter(([k, v]) => k !== 'coins' && v > 0).map(([k, v]) => `${k}还差${v}`).join(' ');
             if (rem) parts.push(rem);
           }
-        } else if (lm.isPreview) {
-          parts.push('选址预览（建成后自动切换为链上真迹）');
+        } else if (lm.stage === 'showcase' || lm.isPreview) {
+          parts.push('社区定制地标（链上建成后自动同步实景信息）');
         } else {
           parts.push('已落成地标');
         }
@@ -637,19 +637,26 @@ export class Game {
     this.dukeLandmarkBuilt = dukeBuilt;
     this.dukeReclaimSite = dukeSite;
 
-    // Preview site for "霓猫公爵府" (A:3,0:9,9) when toggled on and neither built nor active reclaim site yet.
-    if (!dukeBuilt && !dukeSite && isCustomAssetsEnabled() && isPreviewDukeEnabled()) {
-      const dukeRule = getDukePalaceRule();
-      const previewGrid = dukeRule?.previewGrid || 'A:3,0:9,9';
-      const parsed = parseGridId(previewGrid) || { blockId: '3,0', gx: 9, gy: 9 };
-      placeLandmark({
-        grid_id: previewGrid,
-        block_id: dukeRule?.previewBlock || parsed.blockId,
-        site_id: dukeRule?.siteId || 'rcl_2f514703a3',
-        owner_nickname: '霓猫公爵',
-        artwork_title: dukeRule?.label || '霓猫公爵府',
-        notice: '极北丰产果园 (3,0:9,9) 选址预览 · 建成地标后自动切换',
-      }, { isPreview: true, stage: 'preview' });
+    // Community showcase & user-uploaded grid landmarks from manifest.json (visible to all public spectators by default).
+    if (isCustomAssetsEnabled() && isShowcaseVisible()) {
+      for (const entry of getShowcaseGridEntries()) {
+        if (seen.has(entry.gridId)) continue;
+        // Skip showcase if the same owner already has a real built landmark in this block
+        const ownerBuiltHere = entry.rule.owner && [...this.landmarks.values()].some(
+          (x) => x.stage === 'built' && x.bid === entry.blockId && x.data?.owner_nickname === entry.rule.owner
+        );
+        if (ownerBuiltHere) continue;
+        placeLandmark({
+          grid_id: entry.gridId,
+          block_id: entry.blockId,
+          gx: entry.gx,
+          gy: entry.gy,
+          site_id: entry.rule.siteId || '',
+          owner_nickname: entry.rule.owner || '',
+          artwork_title: entry.rule.label || '社区定制地标',
+          notice: entry.rule.subtitle || '',
+        }, { isPreview: false, stage: 'showcase' });
+      }
     }
 
     // Optional custom block-level decorations from manifest.blocks
@@ -1505,13 +1512,14 @@ export class Game {
 
     // landmark & custom palace nameplates
     for (const lm of this.landmarks.values()) {
-      const minZ = lm.isCustom ? 0.62 : 1.15;
+      const minZ = lm.isCustom ? 0.5 : 1.15;
       if (zoom < minZ) continue;
       const [sx, sy] = this.worldToScreen(lm.x, lm.y - lm.spr.ay);
       if (sx < -120 || sy < -50 || sx > this.cssW + 120 || sy > this.cssH + 50) continue;
       const title = lm.rule?.label || lm.data?.artwork_title || '艺术地标';
       const sub = lm.stage === 'reclaim'
         ? (lm.data?.progress_pct != null ? `建设中 ${lm.data.progress_pct}%` : '开垦建设中')
+        : lm.stage === 'showcase' ? (lm.data?.owner_nickname || '社区地标')
         : lm.isPreview ? '选址预览'
         : (lm.data?.owner_nickname && lm.rule?.label ? '地标' : lm.data?.owner_nickname || null);
       this.plate(ctx, sx, sy - 10, `★ ${truncate(title, 12)}`, {

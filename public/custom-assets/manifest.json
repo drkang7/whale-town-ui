@@ -1,10 +1,11 @@
 {
+  "$comment": "Community-extensible custom art asset registry for WhaleTown Pixel Spectator UI. Any resident or faction can register landmark sprites, grid overrides, building overrides, or character skins here via PR, or test locally in the browser via 美术工坊 (stored in localStorage only; server.py stays strictly read-only).",
   "version": 1,
   "enabled": true,
   "landmarksByOwner": {
     "霓猫公爵": {
       "label": "霓猫公爵府",
-      "subtitle": "暗夜星海 · 极北御园公爵府",
+      "subtitle": "暗夜星海 · 极北御园公爵府（社区示范地标）",
       "image": "custom-assets/duke-palace.png",
       "fallbackSprite": "dukePalace",
       "targetWidth": 116,
@@ -20,7 +21,7 @@
   "grids": {
     "A:3,0:9,9": {
       "label": "霓猫公爵府",
-      "subtitle": "极北丰产果园 · 黄金格位 A:3,0:9,9",
+      "subtitle": "极北丰产果园 · 社区定制地标示范 (A:3,0:9,9)",
       "owner": "霓猫公爵",
       "siteId": "rcl_2f514703a3",
       "image": "custom-assets/duke-palace.png",
@@ -29,7 +30,7 @@
       "scale": 1.0,
       "anchorYOffset": 2,
       "chromaKey": "auto",
-      "previewOnlyUntilBuilt": true,
+      "showAsShowcase": true,
       "glowColor": "215,155,255"
     }
   },

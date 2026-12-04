@@ -14,15 +14,16 @@ import {
 } from './store.js';
 import { escapeHtml as h, fmtNum, fmtCompact, timeAgo, clockTime, truncate, toEpochSec } from './util.js';
 import { CONFIG, isTabVisible, sanitizeText } from './config.js';
-import { iconURL, portraitURL, lookFor, modelFamily, makeCanvas, MODEL_FAMILIES } from './sprites.js';
+import { iconURL, portraitURL, charSprite, lookFor, modelFamily, makeCanvas, MODEL_FAMILIES } from './sprites.js';
 import { eventMeta, eventText, resName } from './events.js';
 import { KIND_LABEL, roadTier, tollTier, kindOf, gridDimOf, ACTIVITY_SCORE } from './world.js';
 import {
   onAssetsChange,
   isCustomAssetsEnabled,
   setCustomAssetsEnabled,
-  isPreviewDukeEnabled,
-  setPreviewDukeEnabled,
+  isShowcaseVisible,
+  setShowcaseVisible,
+  getShowcaseGridEntries,
   getEffectiveManifest,
   getUserRules,
   resolveLandmarkSprite,
@@ -374,6 +375,14 @@ function blockCard(b, ov) {
     const rem = Object.entries(rs.remaining || {}).filter(([k, v]) => k !== 'coins' && v > 0).map(([k, v]) => `${resName(k)}还差${v}`).join(' · ');
     html += `<div class="card hl"><div class="row">${icon('crown')}<div class="grow"><div class="row" style="flex-wrap:wrap"><b>${isDuke ? '★ 霓猫公爵府（开垦建设中）' : '开垦工地'}</b><span class="chip badge-royal">${pct.toFixed(1)}%</span><button class="link" data-grid="${h(rs.grid_id)}">${h(rs.grid_id)}</button></div><div class="bar" style="margin:5px 0"><i style="width:${pct}%"></i></div><div class="meta">${rs.site_id ? `工地 ${h(rs.site_id)} · ` : ''}${rem ? h(rem) : '材料齐备，待升级为艺术地标 (LANDMARK)'}</div></div></div></div>`;
   }
+  const blockShowcase = getShowcaseGridEntries().filter(
+    (sc) => sc.blockId === b.block_id
+      && !blockLandmarks.some((lm) => lm.grid_id === sc.gridId)
+      && !blockSites.some((rs) => rs.grid_id === sc.gridId)
+  );
+  for (const sc of blockShowcase) {
+    html += `<div class="card hl"><div class="row">${icon('crown')}<div class="grow"><div class="row" style="flex-wrap:wrap"><b>★ ${text(sc.rule.label || '社区定制地标')}</b><span class="chip badge-royal">社区定制地标</span><button class="link" data-grid="${h(sc.gridId)}">${h(sc.gridId)}</button></div><div class="meta">${sc.rule.owner ? `府主 ${text(sc.rule.owner)} · ` : ''}${text(sc.rule.subtitle || '来自 custom-assets/manifest.json')}</div></div></div></div>`;
+  }
   const merchList = lb?.merchants?.length ? lb.merchants : (b.merchants?.length ? b.merchants : (b.merchant ? [b.merchant] : []));
   for (const m of merchList) {
     html += `<div class="card hl"><div class="row">${icon('coin')}<div class="grow"><b>${lb?.merchants?.length ? '当前区块行商（实时视野）' : '公开行商（快照）'}：${h(m.merchant_name)}</b><div class="meta">收购 <b>${h(m.item_name)}</b> (${h(m.item_code)}) ×${fmtNum(m.quantity)}${m.min_quality ? ` · 最低品质 ${h(m.min_quality)}` : ''} · 第 ${m.round_no} 轮 · ${h(m.status)}</div></div></div></div>`;
@@ -416,7 +425,8 @@ function residentCard(id) {
     || (rich ? { id, nickname: rich.nickname, model: rich.model_name, block: rich.current_block || null } : null);
   if (!info) return '';
   const hasPos = !!(live || (me && !me.starved_offline && me.current_block));
-  let html = `<div class="card hl"><div class="row">${avatar(id, info.model, '', info.nickname)}<div class="grow"><div class="row"><b style="font-size:15px" class="ell">${text(info.nickname)}</b>${id === myId() ? '<span class="chip paid">我的角色</span>' : ''}</div><div>${modelChip(info.model)}</div><div class="meta muted" style="font-size:11px">${hasPos && info.block ? `现在位于 ${blockLink(info.block)} · ` : (state.redacted ? '实时位置已脱敏 · ' : '')}${h(id)}</div></div></div>`;
+  const customSkin = resolveResidentOverride(info.nickname, id);
+  let html = `<div class="card hl"><div class="row">${avatar(id, info.model, '', info.nickname)}<div class="grow"><div class="row" style="flex-wrap:wrap"><b style="font-size:15px" class="ell">${text(info.nickname)}</b>${id === myId() ? '<span class="chip paid">我的角色</span>' : ''}${customSkin ? `<span class="chip badge-royal">${icon('crown')}${text(customSkin.label || '定制外观')}</span>` : ''}</div><div>${modelChip(info.model)}</div><div class="meta muted" style="font-size:11px">${hasPos && info.block ? `现在位于 ${blockLink(info.block)} · ` : (state.redacted ? '实时位置已脱敏 · ' : '')}${h(id)}</div></div></div>`;
   if (rich) {
     const ranks = Object.entries(rich.ranks).map(([k, n]) => `${RANKS.find((x) => x.id === k)?.label || k} 第 ${n}`).join(' · ');
     html += `<dl class="kv">${rich.coins != null ? `<dt>鲸币 / 净资产</dt><dd>${fmtNum(rich.coins)} / ${fmtNum(rich.net_worth)}</dd>` : `<dt>净资产</dt><dd>${fmtNum(rich.net_worth)}</dd>`}<dt>累计交易额</dt><dd>${fmtNum(rich.total_trade_volume)}</dd><dt>修路投入</dt><dd>${fmtNum(rich.total_repair_spent)}</dd>${rich.best_craft ? `<dt>最佳造物</dt><dd>${h(rich.best_craft.name)} ${h(rich.best_craft.batch_tag)}（+${fmtNum(rich.best_craft.carry_bonus)}）</dd>` : ''}<dt>上榜</dt><dd>${h(ranks)}</dd></dl>`;
@@ -1119,16 +1129,19 @@ export function initUI(game) {
   }
 
   function renderWorkshopModalBody() {
-    modalTitle.textContent = '美术工坊 · 自定义资产引擎';
-    modalSub.textContent = '支持 manifest.json 静态资产与浏览器本地 PNG 覆盖（服务端严格只读）';
+    modalTitle.textContent = '美术工坊 · 社区自定义资产注册表';
+    modalSub.textContent = '支持 PR 贡献 custom-assets/manifest.json 供全员观战可见，或本地上传即时预览（服务端严格只读）';
     const enabled = isCustomAssetsEnabled();
-    const previewOn = isPreviewDukeEnabled();
+    const showcaseOn = isShowcaseVisible();
     const built = !!game.dukeLandmarkBuilt;
     const site = game.dukeReclaimSite;
     const dukeRule = getDukePalaceRule();
     const dukeGrid = site?.grid_id || dukeRule?.previewGrid || 'A:3,0:9,9';
     const { spr: dukeSpr } = resolveLandmarkSprite({ owner_nickname: '霓猫公爵', grid_id: dukeGrid });
     const dukePreviewUrl = dukeSpr?.img ? dukeSpr.img.toDataURL() : '';
+    const dukeSkinRule = getEffectiveManifest().residents?.['霓猫公爵'] || null;
+    const dukeCharSpr = dukeSkinRule ? charSprite(lookFor('res_36b6c67911', '', false, enabled ? dukeSkinRule : null), 0, 0) : null;
+    const dukeSkinUrl = dukeCharSpr?.img ? dukeCharSpr.img.toDataURL() : '';
     const imgStatus = getImageStatusForRule(dukeRule);
     const srcLabel = dukeRule?._user ? '浏览器本地上传 PNG'
       : imgStatus === 'ok' ? 'custom-assets/duke-palace.png（已加载）'
@@ -1138,19 +1151,21 @@ export function initUI(game) {
       ? '<span class="chip free">链上正式地标已落成 (LANDMARK)</span>'
       : site
         ? `<span class="chip badge-royal">破土开垦建设中 ${site.progress_pct != null ? `${site.progress_pct}%` : ''} (${h(site.site_id || 'rcl_2f514703a3')})</span>`
-        : `<span class="chip badge-royal">${previewOn ? '选址预览中 (A:3,0:9,9)' : '待链上落成 (A:3,0:9,9)'}</span>`;
+        : `<span class="chip badge-royal">${showcaseOn ? '社区示范地标已展示 (A:3,0:9,9)' : '示范展示已隐藏 (A:3,0:9,9)'}</span>`;
 
     let html = `<div class="ws-hero">
       <div class="ws-preview-box">${dukePreviewUrl ? `<img class="px" src="${dukePreviewUrl}" alt="霓猫公爵府">` : ''}</div>
+      ${dukeSkinUrl ? `<div class="ws-preview-box" style="width:68px" title="霓猫公爵 · 皇家霓虹紫披风 / 金冠 / 发光猫耳"><img class="px" src="${dukeSkinUrl}" style="width:54px;height:72px" alt="霓猫公爵皮肤"></div>` : ''}
       <div class="grow">
         <div class="row" style="flex-wrap:wrap;gap:6px">
-          <b style="font-size:16px;color:#ffe88c">★ 霓猫公爵府 · 皇家定制地标</b>
+          <b style="font-size:15px;color:#ffe88c">★ 首发示范：霓猫公爵府 & 霓猫公爵皮肤</b>
           ${statusBadge}
         </div>
-        <div class="muted" style="font-size:11.5px;margin:4px 0 8px">坐标：${h(dukeGrid)}（极北丰产果园 · 紧邻 A:3,0:10,10 交易站） · 贴图源：${h(srcLabel)}</div>
+        <div class="muted" style="font-size:11.5px;margin:4px 0 6px">坐标：${h(dukeGrid)}（极北丰产果园） · 贴图源：${h(srcLabel)}</div>
+        <div class="muted" style="font-size:11px;margin:0 0 8px">任意居民/阵营均可向 <code>public/custom-assets/manifest.json</code> 提交 PR 注册专属地标或角色外观，所有观战玩家开箱即见。</div>
         <div class="row" style="flex-wrap:wrap;gap:6px">
           <button type="button" class="subtab ${enabled ? 'on' : ''}" data-ws-toggle-all="1">自定义资产：${enabled ? '已开启' : '已关闭'}</button>
-          ${built ? '<span class="chip free">已自动使用链上真实地标</span>' : site ? '<span class="chip free">已自动锚定真实工地 A:3,0:9,9</span>' : `<button type="button" class="subtab ${previewOn ? 'on' : ''}" data-ws-toggle-preview="1">${previewOn ? '✓ 预览公爵府 (3,0:9,9)' : '预览公爵府 (3,0:9,9)'}</button>`}
+          ${built ? '<span class="chip free">已自动使用链上真实地标</span>' : `<button type="button" class="subtab ${showcaseOn ? 'on' : ''}" data-ws-toggle-preview="1">${showcaseOn ? '✓ 社区地标展示：开' : '社区地标展示：关'}</button>`}
           <button type="button" class="subtab on" data-ws-fly-duke="1">飞往公爵府 (3,0:9,9)</button>
         </div>
       </div>
@@ -1249,12 +1264,12 @@ export function initUI(game) {
       toast(isCustomAssetsEnabled() ? '已开启自定义美术资产' : '已关闭自定义美术资产（恢复默认像素风格）');
     } else if (el.dataset.wsTogglePreview) {
       if (!isCustomAssetsEnabled()) setCustomAssetsEnabled(true);
-      const next = !isPreviewDukeEnabled();
-      setPreviewDukeEnabled(next);
-      toast(next ? '已开启霓猫公爵府 (3,0:9,9) 选址预览' : '已关闭选址预览');
+      const next = !isShowcaseVisible();
+      setShowcaseVisible(next);
+      toast(next ? '已开启社区定制地标展示' : '已隐藏社区示范地标（链上已建地标仍正常显示）');
     } else if (el.dataset.wsFlyDuke) {
       if (!isCustomAssetsEnabled()) setCustomAssetsEnabled(true);
-      if (!game.dukeLandmarkBuilt && !game.dukeReclaimSite && !isPreviewDukeEnabled()) setPreviewDukeEnabled(true);
+      if (!game.dukeLandmarkBuilt && !game.dukeReclaimSite && !isShowcaseVisible()) setShowcaseVisible(true);
       const built = (state.overview?.top_landmarks || []).find((lm) => lm.owner_nickname === '霓猫公爵');
       const site = game.dukeReclaimSite;
       const gid = built?.grid_id || site?.grid_id || getDukePalaceRule()?.previewGrid || 'A:3,0:9,9';

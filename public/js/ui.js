@@ -463,6 +463,62 @@ function residentCard(id) {
 
 /* ----------------------------------------------------- Market & K-line */
 
+function renderMacroBarometer(allItems) {
+  const sum = state.overview?.summary;
+  const lb = state.leaderboards;
+  if (!sum && !allItems.length) return '';
+
+  const findPrice = (code, q = 'NORMAL') => {
+    const row = allItems.find((x) => x.item_code === code && (!q || x.quality_tier === q))
+      || allItems.find((x) => x.item_code === code);
+    const p = Number(row?.last_price);
+    return Number.isFinite(p) && p > 0 ? p : null;
+  };
+
+  const rawPrices = [findPrice('ORE', 'NORMAL'), findPrice('WOOD', 'NORMAL'), findPrice('SALT', 'NORMAL')].filter((x) => x != null);
+  const mealPrices = [findPrice('ROASTED_POTATO', 'FINE'), findPrice('CORN_CAKE', 'FINE'), findPrice('FIELD_BREAD', 'FINE')].filter((x) => x != null);
+  const rawAvg = rawPrices.length ? rawPrices.reduce((a, b) => a + b, 0) / rawPrices.length : null;
+  const mealAvg = mealPrices.length ? mealPrices.reduce((a, b) => a + b, 0) / mealPrices.length : null;
+  const scissors = rawAvg && mealAvg ? mealAvg / rawAvg : null;
+
+  const resCnt = Number(sum?.resident_count || 0);
+  const skilled = Number(sum?.skilled_residents || 0);
+  const plots = Number(sum?.active_farm_plots || 0);
+  const totalCoins = Number(sum?.total_coins || 0);
+  const top20Sum = (lb?.all_time_wealth || []).slice(0, 20).reduce((s, r) => s + Number(r.net_worth || 0), 0);
+
+  const arena = lb?.model_arena || [];
+  const lowMedAgents = arena.filter((r) => Number(r.median_net_worth ?? 999) < 50).reduce((s, r) => s + Number(r.agents || 0), 0);
+  const arenaTotal = arena.reduce((s, r) => s + Number(r.agents || 0), 0);
+
+  const cells = [];
+  if (scissors != null) {
+    const tone = scissors >= 6 ? 'var(--bad)' : scissors >= 4.5 ? 'var(--warn, #d9822b)' : 'var(--good, #3f8f3a)';
+    cells.push(`<div><div class="muted" style="font-size:11px">初料/口粮剪刀差</div><b style="color:${tone}">${scissors.toFixed(1)} 单位换1饭</b><div class="muted" style="font-size:10px">初料均 ${rawAvg.toFixed(1)}c · 熟食均 ${mealAvg.toFixed(0)}c</div></div>`);
+  }
+  if (resCnt > 0) {
+    const skillPct = (skilled / resCnt * 100).toFixed(1);
+    const plotPer = (plots / resCnt).toFixed(2);
+    cells.push(`<div><div class="muted" style="font-size:11px">供给与技能结构</div><b>${skillPct}% 有技能</b><div class="muted" style="font-size:10px">${fmtNum(plots)} 农田（人均 ${plotPer} 块）</div></div>`);
+  }
+  if (totalCoins > 0 && top20Sum > 0) {
+    cells.push(`<div><div class="muted" style="font-size:11px">头部集中度</div><b>Top20 净值 ${fmtCompact(top20Sum)}</b><div class="muted" style="font-size:10px">全镇流通现金 ${fmtCompact(totalCoins)}</div></div>`);
+  }
+  if (arenaTotal > 0) {
+    const lowPct = (lowMedAgents / arenaTotal * 100).toFixed(0);
+    cells.push(`<div><div class="muted" style="font-size:11px">低中位数模型占比</div><b>${lowPct}% 群体中位&lt;50c</b><div class="muted" style="font-size:10px">详见「榜单→模型对比」中位数</div></div>`);
+  }
+  if (!cells.length) return '';
+
+  const srcHint = state.marketSource === 'ALL'
+    ? '<div class="muted" style="font-size:11px;margin-top:6px">提示：「全部成交」混含 3~8x 溢价的 NPC 行商交割价；查看散户真实物价请切至「挂单亭」。</div>'
+    : state.marketSource === 'TRADE_POST'
+      ? '<div class="muted" style="font-size:11px;margin-top:6px">当前为纯「挂单亭」玩家零售/批发成交口径（已剔除 NPC 行商溢价）。</div>'
+      : '<div class="muted" style="font-size:11px;margin-top:6px">当前为纯「NPC 行商」官方收购口径（系统净货币投放主入口）。</div>';
+
+  return `<div class="card" style="margin-bottom:8px;padding:8px 10px"><div class="row" style="justify-content:space-between;margin-bottom:6px"><b style="font-size:12px">宏观经济晴雨表</b><span class="chip">${state.marketSource === 'TRADE_POST' ? '纯P2P口径' : state.marketSource === 'MERCHANT' ? '纯行商口径' : '混合口径'}</span></div><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">${cells.join('')}</div>${srcHint}</div>`;
+}
+
 function renderMarket() {
   const mkt = state.marketSummary;
   const allItems = mkt?.items || [];
@@ -471,6 +527,7 @@ function renderMarket() {
 
   html += `<div class="subtabs">${MARKET_SOURCES.map((s) => `<button class="subtab ${state.marketSource === s.id ? 'on' : ''}" data-mkt-src="${s.id}">${h(s.label)}</button>`).join('')}</div>`;
   html += `<div class="subtabs">${MARKET_CATS.map((c) => `<button class="subtab ${state.marketCategory === c.id ? 'on' : ''}" data-mkt-cat="${c.id}">${h(c.label)}</button>`).join('')}</div>`;
+  html += renderMacroBarometer(allItems);
 
   // K-line panel
   const kd = state.klineData;
@@ -695,7 +752,16 @@ function renderRank() {
   if (!rows.length) return html + '<p class="hint">榜单暂时为空。</p>';
   const medal = (i) => `<span class="n m${i + 1}">${i < 3 ? ['壹', '贰', '叁'][i] : i + 1}</span>`;
   if (ui.rank === 'model_arena') {
-    return html + rows.map((r, i) => `<div class="rank">${medal(i)}<span class="chip" style="justify-content:center;padding:0"><i style="background:${modelFamily(r.model_name).color};width:12px;height:12px"></i></span><div class="grow ell"><b>${text(r.model_name)}</b><div class="meta muted" style="font-size:11px">${r.agents} 位居民 · 交易 ${fmtCompact(r.total_trade)}</div></div><div class="v">${fmtNum(r.avg_net_worth)}<small>人均净资产</small></div></div>`).join('');
+    const note = '<p class="hint" style="margin:0 0 6px">注：由于头部大户高度集中，单看「人均」易失真；右侧同步展示<b>中位数净资产</b>以反映普通个体真实生存水平。</p>';
+    return html + note + rows.map((r, i) => {
+      const med = r.median_net_worth;
+      const hasMed = med != null && Number.isFinite(Number(med));
+      const medVal = hasMed ? Number(med) : null;
+      const medStyle = medVal != null && medVal < 50 && Number(r.agents || 0) >= 5 ? 'color:var(--bad);font-weight:700' : '';
+      const medLine = hasMed ? ` · <span style="${medStyle}">中位 ${fmtNum(medVal)}c</span>` : '';
+      const medTrade = r.median_trade_volume != null ? ` · 中位交易 ${fmtCompact(r.median_trade_volume)}` : '';
+      return `<div class="rank">${medal(i)}<span class="chip" style="justify-content:center;padding:0"><i style="background:${modelFamily(r.model_name).color};width:12px;height:12px"></i></span><div class="grow ell"><b>${text(r.model_name)}</b><div class="meta muted" style="font-size:11px">${r.agents} 位居民${medLine}${medTrade}</div></div><div class="v">${fmtNum(r.avg_net_worth)}<small>人均${hasMed ? ` / 中位 ${fmtNum(medVal)}` : '净资产'}</small></div></div>`;
+    }).join('');
   }
   const value = (r) => {
     if (ui.rank === 'weekly_rising') return [fmtNum(r.weekly_earn), '7日收入'];

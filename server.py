@@ -60,6 +60,7 @@ MAX_CACHE_ENTRIES = 256
 PEER_RE = re.compile(r"^res_[a-zA-Z0-9_-]{4,32}$")
 POST_ID_RE = re.compile(r"^fp_[a-zA-Z0-9_-]{4,32}$")
 BLOCK_ID_RE = re.compile(r"^\d{1,2},\d{1,2}$")
+REASON_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 
 # local alias -> (upstream GET path, fixed upstream query, default cache seconds).
 # Strictly read-only by construction; /inbox always sends peek=true so unread state is never mutated.
@@ -75,6 +76,8 @@ _cache: dict = {}
 _cache_lock = threading.Lock()
 _social_cache: dict = {"sig": None, "data": None}
 _social_lock = threading.Lock()
+_ledger_meta_cache: dict = {"sig": None, "data": None}
+_ledger_meta_lock = threading.Lock()
 
 
 def sanitize_query(query: str) -> str:
@@ -460,6 +463,135 @@ def read_social_journal():
     return data
 
 
+def read_ledger_enrichment():
+    """Build a lightweight cached nickname & ref_id note lookup from local agent/journal.jsonl."""
+    try:
+        st = JOURNAL.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {"nicknames": {}, "refs": {}}
+
+    with _ledger_meta_lock:
+        if _ledger_meta_cache["sig"] == sig and _ledger_meta_cache["data"] is not None:
+            return _ledger_meta_cache["data"]
+
+    nicknames: dict[str, str] = {}
+    refs: dict[str, dict] = {}
+
+    def note_nick(rid, nick):
+        if rid and nick and isinstance(rid, str) and rid.startswith("res_"):
+            nicknames[rid] = str(nick)
+
+    def note_ref(ref_id, **info):
+        if not ref_id or not isinstance(ref_id, str):
+            return
+        cur = refs.setdefault(ref_id, {})
+        for k, v in info.items():
+            if v and not cur.get(k):
+                cur[k] = v
+
+    try:
+        with JOURNAL.open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = redact(json.loads(line))
+                except ValueError:
+                    continue
+                cmd = entry.get("cmd")
+                args = entry.get("args") or []
+                res = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+                if not res:
+                    continue
+
+                # Learn nicknames from common response structures
+                for k_id, k_nm in (
+                    ("resident_id", "nickname"),
+                    ("to_resident_id", "to_nickname"),
+                    ("from_resident_id", "from_nickname"),
+                    ("seller_id", "seller_nickname"),
+                    ("buyer_id", "buyer_nickname"),
+                    ("author_id", "author_nickname"),
+                    ("owner_id", "owner_nickname"),
+                    ("winner_resident_id", "winner_nickname"),
+                ):
+                    note_nick(res.get(k_id), res.get(k_nm))
+                for sub_k in ("seller", "buyer", "proposer", "accepter"):
+                    sub = res.get(sub_k)
+                    if isinstance(sub, dict):
+                        note_nick(sub.get("resident_id"), sub.get("nickname"))
+                for list_k in ("other_residents_here", "residents_preview", "residents_here", "items", "unread_dms", "pending_replies", "reserved_trade_listings", "new_transfers"):
+                    arr = res.get(list_k)
+                    if not isinstance(arr, list):
+                        continue
+                    for it in arr:
+                        if not isinstance(it, dict):
+                            continue
+                        note_nick(it.get("resident_id") or it.get("id"), it.get("nickname") or it.get("name"))
+                        note_nick(it.get("seller_id"), it.get("seller_nickname"))
+                        note_nick(it.get("buyer_id"), it.get("buyer_nickname"))
+                        note_nick(it.get("from_resident_id"), it.get("from_nickname"))
+                        note_nick(it.get("to_resident_id"), it.get("to_nickname"))
+                        note_nick(it.get("owner_id"), it.get("owner_nickname"))
+                        if it.get("listing_id") and isinstance(it.get("asset"), dict):
+                            a = it["asset"]
+                            nm = a.get("name") or a.get("code") or ""
+                            qty = a.get("quantity")
+                            detail = f"{nm} ×{qty}" if nm and qty else nm
+                            note_ref(it["listing_id"], note=detail, block_id=it.get("block_id"))
+                        if it.get("merchant_order_id"):
+                            nm = it.get("item_name") or it.get("item_code") or ""
+                            qty = it.get("quantity")
+                            mname = it.get("merchant_name") or ""
+                            detail = f"{mname} · {nm}×{qty}" if mname and nm and qty else (f"{nm}×{qty}" if nm and qty else mname)
+                            note_ref(it["merchant_order_id"], note=detail, block_id=it.get("block_id"))
+                        if list_k == "new_transfers" and it.get("id"):
+                            tid = str(it["id"])
+                            note_ref(tid, note=it.get("note") or it.get("summary") or "", block_id=it.get("block_id"))
+                            if tid.isdigit():
+                                note_ref(f"trf_{tid}", note=it.get("note") or it.get("summary") or "", block_id=it.get("block_id"))
+
+                # Enrich specific command ref_ids
+                if cmd == "post-fill" and res.get("listing_id"):
+                    note_ref(res["listing_id"], note=res.get("detail") or res.get("message") or "", block_id=res.get("block_id"))
+                elif cmd == "post-list" and res.get("listing_id"):
+                    note_ref(res["listing_id"], note=res.get("detail") or res.get("message") or "", block_id=res.get("block_id"))
+                elif cmd == "merchant-fulfill":
+                    mid = res.get("merchant_order_id") or _arg_opt(args, ("--order", "--id"))
+                    if mid:
+                        nm = res.get("item_name") or res.get("item_code") or ""
+                        qty = res.get("quantity")
+                        detail = f"{nm} ×{qty}" if nm and qty else (res.get("message") or "")
+                        note_ref(mid, note=detail, block_id=res.get("block_id"))
+                elif cmd == "transfer":
+                    tid = res.get("transfer_id") or res.get("id")
+                    note_txt = res.get("note") or _arg_opt(args, ("--note",)) or ""
+                    if tid:
+                        note_ref(str(tid), note=note_txt, block_id=res.get("block_id"))
+                        if str(tid).isdigit():
+                            note_ref(f"trf_{tid}", note=note_txt, block_id=res.get("block_id"))
+                elif cmd == "forum-post" and res.get("post_id"):
+                    note_ref(res["post_id"], note=res.get("title") or _arg_opt(args, ("--title",)) or "")
+                elif cmd == "forum-reply" and res.get("reply_id"):
+                    content = str(res.get("content") or _arg_opt(args, ("--content",)) or "")
+                    note_ref(res["reply_id"], note=content[:60], post_id=res.get("post_id"))
+                elif cmd == "reclaim-grid":
+                    rs = res.get("reclaim_site") if isinstance(res.get("reclaim_site"), dict) else None
+                    if rs and rs.get("site_id"):
+                        gid = f"{rs.get('town_id') or 'A'}:{rs.get('block_id')}:{rs.get('gx')},{rs.get('gy')}"
+                        note_ref(rs["site_id"], note=f"开垦地块 {gid}", block_id=rs.get("block_id"))
+    except OSError:
+        pass
+
+    data = {"nicknames": nicknames, "refs": refs}
+    with _ledger_meta_lock:
+        _ledger_meta_cache["sig"] = sig
+        _ledger_meta_cache["data"] = data
+    return data
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "WhaleTownUI/1.0"
     protocol_version = "HTTP/1.1"
@@ -579,6 +711,55 @@ class Handler(BaseHTTPRequestHandler):
             up_pairs.sort()
             ttl = effective_ttl(query, 30)
             status, body = upstream_get("/landmarks", urllib.parse.urlencode(up_pairs), ttl, token=token)
+            return self._send(status, body, "application/json; charset=utf-8", {"X-Cache-TTL": f"{ttl:g}"})
+
+        if path == "/local/ledger":
+            token = Config.credentials().get("permanent_token")
+            if not token:
+                return self._json(404, {"error": "NO_LOCAL_AGENT"})
+            qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+            try:
+                limit = max(1, min(100, int((qs.get("limit") or ["50"])[0])))
+            except ValueError:
+                limit = 50
+            try:
+                offset = max(0, int((qs.get("offset") or ["0"])[0]))
+            except ValueError:
+                offset = 0
+            up_pairs = [("limit", str(limit)), ("offset", str(offset))]
+            reason = (qs.get("reason") or [""])[0].strip()
+            if reason:
+                if not REASON_RE.match(reason):
+                    return self._json(400, {"error": "INVALID_REASON"})
+                up_pairs.append(("reason", reason))
+            up_pairs.sort()
+            ttl = effective_ttl(query, 6)
+            status, body = upstream_get("/me/ledger", urllib.parse.urlencode(up_pairs), ttl, token=token)
+            if status == 200:
+                try:
+                    data = json.loads(body)
+                    if isinstance(data, dict) and isinstance(data.get("items"), list):
+                        meta = read_ledger_enrichment()
+                        nicks = meta["nicknames"]
+                        refs = meta["refs"]
+                        for it in data["items"]:
+                            if not isinstance(it, dict):
+                                continue
+                            cp = it.get("counterparty")
+                            if isinstance(cp, str) and cp in nicks and not it.get("counterparty_nickname"):
+                                it["counterparty_nickname"] = nicks[cp]
+                            rf = it.get("ref_id")
+                            if isinstance(rf, str) and rf in refs:
+                                info = refs[rf]
+                                if info.get("note") and not it.get("note"):
+                                    it["note"] = info["note"]
+                                if info.get("block_id") and not it.get("block_id"):
+                                    it["block_id"] = info["block_id"]
+                                if info.get("post_id") and not it.get("post_id"):
+                                    it["post_id"] = info["post_id"]
+                        body = json.dumps(redact(data), ensure_ascii=False).encode("utf-8")
+                except ValueError:
+                    pass
             return self._send(status, body, "application/json; charset=utf-8", {"X-Cache-TTL": f"{ttl:g}"})
 
         if path == "/local/social":

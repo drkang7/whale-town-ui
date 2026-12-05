@@ -92,6 +92,16 @@ export const state = {
   me: null,
   localBlock: null,
   myOrders: [],
+  ledger: {
+    items: [],
+    total: 0,
+    hasMore: false,
+    currentCoins: null,
+    loading: false,
+    loadingMore: false,
+    error: null,
+    fetchedAt: 0,
+  },
   journal: [],
   inbox: null,
   social: null,
@@ -300,12 +310,16 @@ async function pollLocal(force = false) {
   if (!state.local.has_agent) return;
   const me = await getJSON(localUrl('/local/me', force));
   const prevBlock = state.me?.current_block;
+  const prevCoins = state.me?.coins;
   state.me = me;
   state.lastLocalSync = Date.now();
   if (me.starved_offline && state.localBlock) { state.localBlock = null; emit('localBlock', null); }
   emit('me', me);
   if (prevBlock && me.current_block && prevBlock !== me.current_block) {
     pollLocalBlock(true).catch(() => {});
+  }
+  if (prevCoins != null && me.coins != null && prevCoins !== me.coins) {
+    fetchLedger({ limit: 50, offset: 0, nocache: true }).catch(() => {});
   }
 }
 
@@ -348,6 +362,65 @@ async function pollJournal() {
   journalCursor = data.total;
   state.journal = [...state.journal, ...data.entries].slice(-300);
   emit('journal', { fresh: data.entries, initial });
+}
+
+function mergeLedgerItems(existing, incoming) {
+  const byId = new Map();
+  for (const it of existing || []) {
+    if (it && it.ledger_id != null) byId.set(it.ledger_id, it);
+  }
+  for (const it of incoming || []) {
+    if (it && it.ledger_id != null) byId.set(it.ledger_id, it);
+  }
+  return [...byId.values()].sort((a, b) => (Number(b.ledger_id) || 0) - (Number(a.ledger_id) || 0));
+}
+
+export async function fetchLedger({ limit = 50, offset = 0, append = false, nocache = false } = {}) {
+  if (CONFIG.disableLocal || !state.local.has_agent) return null;
+  if (append && state.ledger.loadingMore) return state.ledger;
+  if (append) {
+    state.ledger = { ...state.ledger, loadingMore: true, error: null };
+    emit('ledger', state.ledger);
+  } else {
+    const firstLoad = !state.ledger.items.length;
+    state.ledger = { ...state.ledger, loading: true, error: null };
+    if (firstLoad || nocache) emit('ledger', state.ledger);
+  }
+  try {
+    const lim = Math.max(1, Math.min(100, Number(limit) || 50));
+    const off = Math.max(0, Number(offset) || 0);
+    const url = localUrl(`/local/ledger?limit=${lim}&offset=${off}`, nocache);
+    const data = await getJSON(url);
+    const incoming = Array.isArray(data?.items) ? data.items : [];
+    const pag = data?.pagination || {};
+    const total = Number(pag.total ?? incoming.length);
+    const merged = (append || (off === 0 && state.ledger.items.length > lim))
+      ? mergeLedgerItems(state.ledger.items, incoming)
+      : incoming;
+    const hasMore = total > 0 ? merged.length < total : Boolean(pag.has_more);
+    state.ledger = {
+      items: merged,
+      total: Math.max(total, merged.length),
+      hasMore,
+      currentCoins: data?.summary?.current_coins ?? state.me?.coins ?? null,
+      loading: false,
+      loadingMore: false,
+      error: null,
+      fetchedAt: Date.now(),
+    };
+    state.lastLocalSync = Date.now();
+    emit('ledger', state.ledger);
+    return state.ledger;
+  } catch (err) {
+    state.ledger = {
+      ...state.ledger,
+      loading: false,
+      loadingMore: false,
+      error: err.message || '加载收支明细失败',
+    };
+    emit('ledger', state.ledger);
+    return state.ledger;
+  }
 }
 
 export async function fetchDmThread(peerId, { nocache = false } = {}) {
@@ -468,7 +541,13 @@ export async function refreshNow() {
   if (!CONFIG.disableLocal) {
     jobs.push(pollSocial());
     if (state.local.has_agent) {
-      jobs.push(pollLocal(true), pollLocalBlock(true), pollInbox(true), pollJournal());
+      jobs.push(
+        pollLocal(true),
+        pollLocalBlock(true),
+        pollInbox(true),
+        fetchLedger({ limit: 50, offset: 0, nocache: true }),
+        pollJournal(),
+      );
     }
   }
   await Promise.allSettled(jobs);
@@ -535,6 +614,7 @@ export async function start() {
     loop(() => pollLocalBlock(false), () => Math.max(3000, locMs()));
     loop(() => pollInbox(false), () => Math.max(3000, locMs()));
     loop(() => pollOrders(false), () => Math.max(20000, slowMs()));
+    loop(() => fetchLedger({ limit: 50, offset: 0 }), () => Math.max(20000, locMs() * 3));
     loop(() => pollJournal(), locMs);
     loop(() => pollSocial(), () => Math.max(3000, locMs()));
   }

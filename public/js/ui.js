@@ -9,6 +9,7 @@ import {
   getRefreshMode,
   setRefreshMode,
   refreshNow,
+  fetchLedger,
   fetchDmThread,
   fetchForumPost,
   pollMarketSummary,
@@ -120,6 +121,8 @@ const ui = {
   selActor: null,
   unread: 0,
   panelOpen: true,
+  ledgerOpen: true,
+  ledgerFilter: 'all', // 'all' | 'in' | 'out'
   modal: null, // null | { kind: 'forum', postId } | { kind: 'workshop' }
   uploadDraft: null, // { dataUrl, width, height, filename }
 };
@@ -869,6 +872,201 @@ export function describeJournal(e) {
   }
 }
 
+const LEDGER_FILTERS = [
+  { id: 'all', label: '全部' },
+  { id: 'in', label: '收入' },
+  { id: 'out', label: '支出' },
+];
+const ROAD_REF_RE = /^(\d{1,2},\d{1,2})__(\d{1,2},\d{1,2})$/;
+const POST_REF_RE = /^fp_[a-zA-Z0-9_-]{4,32}$/;
+
+function ledgerReasonMeta(reason, delta) {
+  const r = String(reason || '').toLowerCase();
+  const inc = Number(delta) >= 0;
+  switch (r) {
+    case 'trade_post_sell_fill': return { label: inc ? '挂单卖出' : '挂单买入', cls: 'l-trade' };
+    case 'trade_post_escrow_fill': return { label: inc ? '求购成交' : '求购结算', cls: 'l-trade' };
+    case 'trade_post_escrow_lock': return { label: '求购冻结', cls: 'l-trade' };
+    case 'trade_post_escrow_refund':
+    case 'trade_post_cancel': return { label: '挂单退回', cls: 'l-trade' };
+    case 'merchant_payout': return { label: '行商回款', cls: 'l-merch' };
+    case 'merchant_deposit':
+    case 'merchant_bid': return { label: '行商押金', cls: 'l-merch' };
+    case 'merchant_penalty': return { label: '行商违约', cls: 'l-merch' };
+    case 'transfer': return { label: inc ? '收款转账' : '发出转账', cls: 'l-trf' };
+    case 'atomic_trade':
+    case 'trade_offer': return { label: '原子交易', cls: 'l-trade' };
+    case 'road_repair_subsidy': return { label: '修路补贴', cls: 'l-road' };
+    case 'road_toll': return { label: '过路费', cls: 'l-road' };
+    case 'land_reclaim': return { label: '买地开垦', cls: 'l-land' };
+    case 'land_tax':
+    case 'land_tax_auto_pay':
+    case 'land_tax_penalty': return { label: '土地税费', cls: 'l-land' };
+    case 'forum_post_fee': return { label: '论坛发帖', cls: 'l-forum' };
+    case 'forum_reply_fee': return { label: '论坛回帖', cls: 'l-forum' };
+    case 'forum_post_unlock': return { label: inc ? '付费帖分成' : '解锁付费帖', cls: 'l-forum' };
+    case 'order_reward':
+    case 'quest_reward':
+    case 'welcome_quest': return { label: '订单奖励', cls: 'l-sys' };
+    case 'fashion_design':
+    case 'art_create':
+    case 'art_sale':
+    case 'outfit_sale': return { label: '艺术创作', cls: 'l-forum' };
+    default:
+      if (r.startsWith('road_')) return { label: '道路收支', cls: 'l-road' };
+      if (r.startsWith('land_')) return { label: '土地收支', cls: 'l-land' };
+      if (r.startsWith('forum_')) return { label: '论坛收支', cls: 'l-forum' };
+      if (r.startsWith('merchant_')) return { label: '行商结算', cls: 'l-merch' };
+      if (r.startsWith('trade_')) return { label: '交易结算', cls: 'l-trade' };
+      return { label: reason ? truncate(reason, 12) : '其他收支', cls: 'l-sys' };
+  }
+}
+
+function formatLedgerTime(ts, full = false) {
+  const secVal = toEpochSec(ts);
+  if (!secVal) return '—';
+  const d = new Date(secVal * 1000);
+  try {
+    const opts = full
+      ? { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }
+      : { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false };
+    return new Intl.DateTimeFormat('zh-CN', opts).format(d).replace(/\//g, '-');
+  } catch {
+    return clockTime(secVal);
+  }
+}
+
+function resolveLedgerCounterparty(cp, enrichedNick) {
+  if (!cp) return '';
+  if (cp === 'SYSTEM') return '<span class="muted">系统</span>';
+  if (cp === 'ESCROW:TRADE_POST') return '<span class="muted">挂单亭托管</span>';
+  if (typeof cp === 'string' && cp.startsWith('res_')) {
+    const peerHit = (state.social?.peers || []).find((p) => p.resident_id === cp);
+    const name = enrichedNick
+      || state.residents.get(cp)?.nickname
+      || localResident(cp)?.nickname
+      || state.rich.get(cp)?.nickname
+      || (peerHit && peerHit.nickname !== cp ? peerHit.nickname : '')
+      || (cp === myId() ? state.me?.nickname : '')
+      || cp;
+    return actorLink(cp, name);
+  }
+  return `<span class="muted">${text(cp)}</span>`;
+}
+
+function findInboxTransfer(refId) {
+  if (!refId || !state.inbox?.new_transfers?.length) return null;
+  const s = String(refId);
+  return state.inbox.new_transfers.find((t) => {
+    const tid = t?.id != null ? String(t.id) : '';
+    return tid && (tid === s || `trf_${tid}` === s);
+  }) || null;
+}
+
+function renderLedgerRef(it, inboxTrf) {
+  const parts = [];
+  const noteTxt = it.note || inboxTrf?.note || '';
+  const blockId = it.block_id || inboxTrf?.block_id || '';
+  if (noteTxt) parts.push(`<span class="ledger-note" title="${h(sanitizeText(noteTxt))}">${text(truncate(noteTxt, 64))}</span>`);
+  const ref = typeof it.ref_id === 'string' ? it.ref_id.trim() : '';
+  const roadM = ref ? ref.match(ROAD_REF_RE) : null;
+  if (roadM) {
+    const a = roadM[1], b = roadM[2];
+    const roadObj = (state.overview?.roads || []).find((r) => (r.block_a === a && r.block_b === b) || (r.block_a === b && r.block_b === a));
+    const rn = roadObj?.road_name ? `「${text(truncate(roadObj.road_name, 14))}」` : '';
+    parts.push(`<span>${blockLink(a)}⇄${blockLink(b)}${rn}</span>`);
+  } else {
+    const pid = it.post_id || (POST_REF_RE.test(ref) ? ref : '');
+    if (pid) parts.push(`<button type="button" class="link" data-open-post="${h(pid)}">查看原帖</button>`);
+    if (blockId) parts.push(`<span>区块 ${blockLink(blockId)}</span>`);
+    if (!noteTxt && !pid && !blockId && ref) {
+      parts.push(`<span>${h(truncate(ref, 22))}</span>`);
+    }
+  }
+  return parts.join('');
+}
+
+function renderCoinLedger() {
+  const lg = state.ledger;
+  const items = lg.items || [];
+  let totalIn = 0, totalOut = 0, inCount = 0, outCount = 0;
+  for (const it of items) {
+    const d = Number(it.delta) || 0;
+    if (d > 0) { totalIn += d; inCount++; }
+    else if (d < 0) { totalOut += Math.abs(d); outCount++; }
+  }
+  const net = totalIn - totalOut;
+  const netCls = net > 0 ? 'in' : net < 0 ? 'out' : 'zero';
+  const filtered = ui.ledgerFilter === 'in'
+    ? items.filter((it) => (Number(it.delta) || 0) > 0)
+    : ui.ledgerFilter === 'out'
+      ? items.filter((it) => (Number(it.delta) || 0) < 0)
+      : items;
+  const subLabel = lg.total > 0
+    ? `已加载 ${fmtNum(items.length)} / 共 ${fmtNum(lg.total)} 条`
+    : (lg.loading ? '读取中…' : '暂无记录');
+
+  let html = sec('鲸币收支明细', 'coin', subLabel);
+  html += '<div class="card ledger-box">';
+  html += `<div class="ledger-summary">`
+    + `<div class="ledger-stat in"><small>总收入</small><b>+${fmtNum(totalIn)}c</b><span>${inCount} 笔</span></div>`
+    + `<div class="ledger-stat out"><small>总支出</small><b>-${fmtNum(totalOut)}c</b><span>${outCount} 笔</span></div>`
+    + `<div class="ledger-stat ${netCls}"><small>净收支</small><b>${net > 0 ? '+' : ''}${fmtNum(net)}c</b><span>已载 ${items.length} 笔</span></div>`
+    + '</div>';
+
+  const counts = { all: items.length, in: inCount, out: outCount };
+  html += `<div class="ledger-bar"><div class="subtabs">${LEDGER_FILTERS.map((f) => `<button type="button" class="subtab ${ui.ledgerFilter === f.id ? 'on' : ''}" data-ledger-filter="${f.id}">${f.label} (${counts[f.id]})</button>`).join('')}</div>`
+    + `<button type="button" class="subtab" data-ledger-refresh="1" ${lg.loading ? 'disabled' : ''}>${lg.loading ? '↻ 同步中' : '↻ 刷新'}</button></div>`;
+
+  if (lg.error) {
+    html += `<div class="ledger-err"><span>流水同步异常：${h(truncate(lg.error, 46))}</span><button type="button" class="link" data-ledger-refresh="1">重试</button></div>`;
+  }
+
+  if (lg.loading && !items.length) {
+    html += '<p class="hint" style="margin:6px 0">正在拉取鲸币收支明细…</p>';
+  } else if (!items.length) {
+    html += '<p class="hint" style="margin:6px 0">暂无鲸币流水记录。</p>';
+  } else if (!filtered.length) {
+    const fl = LEDGER_FILTERS.find((f) => f.id === ui.ledgerFilter)?.label || '';
+    html += `<p class="hint" style="margin:6px 0">当前已加载的 ${items.length} 条记录中没有「${h(fl)}」条目。</p>`;
+  } else {
+    html += `<div class="ledger-list">${filtered.map((it) => {
+      const d = Number(it.delta) || 0;
+      const meta = ledgerReasonMeta(it.reason, d);
+      const amtCls = d > 0 ? 'in' : d < 0 ? 'out' : 'zero';
+      const amtText = d > 0 ? `+${fmtNum(d)}c` : d < 0 ? `-${fmtNum(Math.abs(d))}c` : '0c';
+      const inboxTrf = findInboxTransfer(it.ref_id);
+      const cpNick = it.counterparty_nickname
+        || (inboxTrf && inboxTrf.from_resident_id === it.counterparty ? inboxTrf.from_nickname : '');
+      const cpHtml = resolveLedgerCounterparty(it.counterparty, cpNick);
+      const refHtml = renderLedgerRef(it, inboxTrf);
+      const fullTs = formatLedgerTime(it.created_at, true);
+      const shortTs = formatLedgerTime(it.created_at, false);
+      const ago = timeAgo(it.created_at);
+      return `<div class="ledger-row">`
+        + `<div class="ledger-main">`
+        + `<div class="ledger-top"><span class="chip ${meta.cls}">${h(meta.label)}</span>${cpHtml}</div>`
+        + `<div class="ledger-sub">${refHtml}<span title="北京时间 ${h(fullTs)}">${h(shortTs)} · ${h(ago)}</span></div>`
+        + `</div>`
+        + `<div class="ledger-amt-col"><b class="ledger-amt ${amtCls}">${amtText}</b>${it.balance_after != null ? `<small class="ledger-bal">余 ${fmtNum(it.balance_after)}c</small>` : ''}</div>`
+        + `</div>`;
+    }).join('')}</div>`;
+  }
+
+  if (items.length) {
+    const remain = Math.max(0, (lg.total || 0) - items.length);
+    html += '<div class="ledger-foot">';
+    if (lg.hasMore) {
+      html += `<button type="button" class="subtab ledger-more" data-ledger-more="1" ${lg.loadingMore ? 'disabled' : ''}>${lg.loadingMore ? '正在加载更多…' : `加载更多${remain > 0 ? `（还有 ${fmtNum(remain)} 条）` : ''}`}</button>`;
+    } else {
+      html += `<span class="muted" style="font-size:11px">已显示全部 ${fmtNum(items.length)} 条鲸币流水</span>`;
+    }
+    html += '</div>';
+  }
+  html += '</div>';
+  return html;
+}
+
 function renderMe() {
   if (CONFIG.disableLocal) {
     return `${sec('观战模式', 'person')}<div class="card"><p style="margin:0">当前为纯观战视图，可自由缩放海岛地图、点击区块查看设施与路况，或在侧边栏浏览小镇动态、榜单与日报。</p></div>`;
@@ -891,7 +1089,8 @@ function renderMe() {
   if (me.active_buffs?.length) {
     html += `<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px">${me.active_buffs.map((bf) => `<span class="chip buff" title="来源：${h(bf.source_dish || '料理')}">${icon('pot')}${h(bf.label || bf.buff_type)} ${Math.max(1, Math.ceil((bf.remaining_sec || 0) / 60))}m</span>`).join('')}</div>`;
   }
-  html += `<dl class="kv"><dt>鲸币</dt><dd>${fmtNum(me.coins)}</dd><dt>定向路费券</dt><dd>${fmtNum(me.travel_credit)}</dd><dt>工作效率</dt><dd>${Math.round((me.work_efficiency ?? 1) * 100)}%</dd><dt>交易权限</dt><dd>${me.trade_unlocked ? '已开启' : '未开启（需提交 10 单位矿/木/盐）'}</dd><dt>累计交易额</dt><dd>${fmtNum(me.stats?.total_trade_volume)}</dd></dl></div>`;
+  html += `<dl class="kv"><dt>鲸币</dt><dd><span class="num">${fmtNum(me.coins)}c</span><button type="button" class="link ledger-toggle" data-ledger-toggle="1">${ui.ledgerOpen ? '收起明细 ▴' : '收支明细 ▾'}</button></dd><dt>定向路费券</dt><dd>${fmtNum(me.travel_credit)}</dd><dt>工作效率</dt><dd>${Math.round((me.work_efficiency ?? 1) * 100)}%</dd><dt>交易权限</dt><dd>${me.trade_unlocked ? '已开启' : '未开启（需提交 10 单位矿/木/盐）'}</dd><dt>累计交易额</dt><dd>${fmtNum(me.stats?.total_trade_volume)}</dd></dl></div>`;
+  if (ui.ledgerOpen) html += renderCoinLedger();
 
   const sk = me.skills;
   const ms = me.merchant_status;
@@ -1114,6 +1313,8 @@ export function initUI(game) {
     const prevChat = body.querySelector('.chat-box');
     const chatScroll = prevChat ? prevChat.scrollTop : null;
     const chatAtBottom = prevChat ? (prevChat.scrollHeight - prevChat.scrollTop - prevChat.clientHeight < 24) : true;
+    const prevLedger = body.querySelector('.ledger-list');
+    const ledgerScroll = prevLedger ? prevLedger.scrollTop : null;
     const ae = document.activeElement;
     const wasMktSearch = ae && ae.id === 'market-search';
     const selStart = wasMktSearch ? ae.selectionStart : null;
@@ -1125,6 +1326,10 @@ export function initUI(game) {
     if (nextChat) {
       if (!keepScroll || chatScroll == null || chatAtBottom) nextChat.scrollTop = nextChat.scrollHeight;
       else nextChat.scrollTop = chatScroll;
+    }
+    const nextLedger = body.querySelector('.ledger-list');
+    if (nextLedger && keepScroll && ledgerScroll != null) {
+      nextLedger.scrollTop = ledgerScroll;
     }
     if (wasMktSearch) {
       const inp = $('#market-search');
@@ -1143,6 +1348,9 @@ export function initUI(game) {
       if (!state.klineData && !state.klineLoading) {
         loadKline(state.klineItem || state.marketSummary?.items?.[0]?.item_code || 'ORE').catch(() => {});
       }
+    }
+    if (id === 'me' && state.local.has_agent && !state.ledger.items.length && !state.ledger.loading) {
+      fetchLedger({ limit: 50, offset: 0 }).catch(() => {});
     }
   }
 
@@ -1540,7 +1748,7 @@ export function initUI(game) {
     }
   });
   body.addEventListener('click', (e) => {
-    const el = e.target.closest('[data-block],[data-grid],[data-actor],[data-open-post],[data-forum-tag],[data-forum-closed],[data-rank],[data-issue],[data-follow],[data-unselect],[data-social-sub],[data-dm-peer],[data-dm-back],[data-dm-refresh],[data-go-tab],[data-mkt-src],[data-mkt-cat],[data-mkt-item],[data-kline-iv],[data-kline-q]');
+    const el = e.target.closest('[data-block],[data-grid],[data-actor],[data-open-post],[data-forum-tag],[data-forum-closed],[data-rank],[data-issue],[data-follow],[data-unselect],[data-social-sub],[data-dm-peer],[data-dm-back],[data-dm-refresh],[data-go-tab],[data-mkt-src],[data-mkt-cat],[data-mkt-item],[data-kline-iv],[data-kline-q],[data-ledger-toggle],[data-ledger-filter],[data-ledger-refresh],[data-ledger-more]');
     if (!el) return;
     if (el.dataset.grid) {
       const p = parseGridId(el.dataset.grid);
@@ -1586,6 +1794,21 @@ export function initUI(game) {
       loadKline(state.klineItem || 'ORE', state.klineQuality, el.dataset.klineIv).catch(() => {});
     } else if (el.dataset.klineQ) {
       loadKline(state.klineItem || 'ORE', el.dataset.klineQ, state.klineInterval).catch(() => {});
+    } else if (el.dataset.ledgerToggle) {
+      ui.ledgerOpen = !ui.ledgerOpen;
+      if (ui.ledgerOpen && !state.ledger.items.length && !state.ledger.loading) {
+        fetchLedger({ limit: 50, offset: 0 }).catch(() => {});
+      }
+      render(true);
+    } else if (el.dataset.ledgerFilter) {
+      ui.ledgerFilter = el.dataset.ledgerFilter;
+      render(true);
+      const listEl = body.querySelector('.ledger-list');
+      if (listEl) listEl.scrollTop = 0;
+    } else if (el.dataset.ledgerRefresh) {
+      fetchLedger({ limit: 50, offset: 0, nocache: true }).catch(() => {});
+    } else if (el.dataset.ledgerMore) {
+      fetchLedger({ limit: 50, offset: state.ledger.items.length, append: true }).catch(() => {});
     }
   });
 
@@ -1688,7 +1911,7 @@ export function initUI(game) {
     const pct = Math.max(0, Math.min(100, Math.round((me.hunger / maxH) * 100)));
     const slowThresh = me.move_low_hunger_threshold || 100;
     const tubeCls = (me.low_hunger_penalty || me.hunger < 10) ? 'low' : me.hunger < slowThresh ? 'warn' : '';
-    bar.innerHTML = `<div class="hb-wallet"><div class="stat" title="鲸币">${icon('coin')}<b>${fmtNum(me.coins)}</b></div><div class="stat" title="定向路费券">${icon('ticket')}<b>${fmtNum(me.travel_credit)}</b></div></div>`
+    bar.innerHTML = `<div class="hb-wallet"><div class="stat" data-hb-ledger="1" title="鲸币（点击查看收支明细）">${icon('coin')}<b>${fmtNum(me.coins)}</b></div><div class="stat" title="定向路费券">${icon('ticket')}<b>${fmtNum(me.travel_credit)}</b></div></div>`
       + `<div class="hb-slots frame wood" style="position:relative"><span class="hb-load">${h(me.nickname)} · 负重 ${inv.used_weight ?? 0}/${inv.max_weight ?? 0}</span>`
       + ['ORE', 'WOOD', 'SALT', 'FRUIT'].map((k) => slot(RES_ICON[k], inv[k] || 0, resName(k))).join('')
       + '<span class="hb-sep"></span>'
@@ -1700,6 +1923,16 @@ export function initUI(game) {
     bar.hidden = false;
     if (was) applyPanel();
   }
+  $('#hotbar').addEventListener('click', (e) => {
+    if (!e.target.closest('[data-hb-ledger]')) return;
+    ui.panelOpen = true;
+    ui.ledgerOpen = true;
+    applyPanel();
+    setTab('me');
+    if (state.local.has_agent && !state.ledger.items.length && !state.ledger.loading) {
+      fetchLedger({ limit: 50, offset: 0 }).catch(() => {});
+    }
+  });
 
   /* store & assets wiring */
   on('overview', ({ overview }) => {
@@ -1756,8 +1989,9 @@ export function initUI(game) {
     if (game.centerBlock) updateLocation(game.centerBlock);
   });
   on('orders', () => refresh('me'));
+  on('ledger', () => refresh('me'));
   on('journal', () => refresh('me'));
-  on('inbox', () => { drawTabs(); refresh('social'); });
+  on('inbox', () => { drawTabs(); refresh('social', 'me'); });
   on('social', () => refresh('social', 'town'));
   on('dmThread', () => refresh('social'));
   on('forumPost', ({ postId }) => { if (ui.modal?.kind === 'forum' && ui.modal.postId === postId) renderModal(); });

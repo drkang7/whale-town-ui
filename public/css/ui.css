@@ -257,6 +257,48 @@ body.no-hotbar #dialogue { bottom: calc(16px + var(--sab)); }
 .px-input:focus { box-shadow: 0 0 0 2px var(--ink); }
 .search-row { margin: 2px 2px 8px; }
 
+/* ---------- Coin Ledger ("我的" 鲸币收支明细) ---------- */
+.ledger-toggle { margin-left: 6px; font-size: 11px; }
+.ledger-box { padding: 8px; }
+.ledger-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 7px; }
+.ledger-stat { background: #fffaf0; box-shadow: 0 0 0 1px #c9a66b; padding: 4px 6px; text-align: center; }
+.ledger-stat small { display: block; font-size: 10.5px; color: var(--muted); font-weight: 700; }
+.ledger-stat b { display: block; font-size: 13px; font-weight: 900; font-variant-numeric: tabular-nums; line-height: 1.3; margin-top: 1px; }
+.ledger-stat span { display: block; font-size: 10px; color: var(--muted); }
+.ledger-stat.in b { color: #2d7d32; }
+.ledger-stat.out b { color: var(--bad); }
+.ledger-stat.zero b { color: var(--text); }
+.ledger-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.ledger-bar .subtabs { margin: 0; gap: 3px; }
+.ledger-bar .subtab { padding: 1px 7px; font-size: 11px; }
+.ledger-err { background: #fce6e2; color: #8c261c; box-shadow: 0 0 0 1px #d48076; padding: 4px 7px; font-size: 11.5px; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.ledger-list { max-height: 360px; overflow-y: auto; background: #fffaf0; box-shadow: 0 0 0 2px #c9a66b; padding: 2px 6px; scrollbar-width: thin; scrollbar-color: #b08a55 transparent; }
+.ledger-list::-webkit-scrollbar { width: 6px; }
+.ledger-list::-webkit-scrollbar-thumb { background: #b08a55; }
+.ledger-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 2px; border-bottom: 1px dotted #d9bf8a; }
+.ledger-row:last-child { border-bottom: 0; }
+.ledger-main { flex: 1; min-width: 0; }
+.ledger-top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 12px; }
+.ledger-sub { margin-top: 2px; font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; word-break: break-word; overflow-wrap: anywhere; }
+.ledger-note { color: var(--text); font-weight: 600; }
+.ledger-amt-col { flex: none; text-align: right; font-variant-numeric: tabular-nums; min-width: 72px; }
+.ledger-amt { display: block; font-size: 13px; font-weight: 900; line-height: 1.25; }
+.ledger-amt.in { color: #2d7d32; }
+.ledger-amt.out { color: var(--bad); }
+.ledger-amt.zero { color: var(--muted); }
+.ledger-bal { display: block; font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+.ledger-foot { margin-top: 7px; text-align: center; }
+.ledger-more { width: 100%; padding: 4px 8px; }
+.chip.l-trade { background: #ffe9b8; color: #6e4510; box-shadow: 0 0 0 1px #c8943a; }
+.chip.l-merch { background: #f8dfa0; color: #6a3e08; box-shadow: 0 0 0 1px #c48b2c; }
+.chip.l-trf { background: #dbeaf7; color: #24527a; box-shadow: 0 0 0 1px #7fa4c7; }
+.chip.l-road { background: #e6ecd8; color: #3e5b27; box-shadow: 0 0 0 1px #95ad74; }
+.chip.l-land { background: #f3dfd0; color: #753e1f; box-shadow: 0 0 0 1px #c08c68; }
+.chip.l-forum { background: #ece1f6; color: #52307a; box-shadow: 0 0 0 1px #a386c4; }
+.chip.l-sys { background: var(--paper-2); color: #5a4224; }
+.hb-wallet .stat[data-hb-ledger] { cursor: pointer; }
+.hb-wallet .stat[data-hb-ledger]:hover { box-shadow: 0 0 0 2px var(--gold); }
+
 /* ---------- Modal overlay (Forum Full-View & Custom Assets Workshop) ---------- */
 #modal-overlay { position: fixed; inset: 0; z-index: 30; background: rgba(16, 11, 7, .66); display: flex; align-items: center; justify-content: center; padding: 16px; }
 #modal-card { width: min(760px, 95vw); max-height: 88vh; display: flex; flex-direction: column; }

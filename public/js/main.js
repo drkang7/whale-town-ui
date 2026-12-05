@@ -59,7 +59,7 @@ if (!state.overview) {
   ui.toast('暂时连不上鲸鲸小镇，先展示空岛地图，恢复后会自动同步', 8000);
 }
 
-// Deep links: ?block=3,0  ?grid=A:3,0:7,7  ?follow=me  ?light=day|night  ?tab=feed|social|rank|news|forum|me  ?zoom=2
+// Deep links: ?block=3,0  ?grid=A:3,0:7,7  ?follow=me  ?light=day|night  ?tab=town|market|feed|social|rank|news|forum|me  ?zoom=2
 const q = new URLSearchParams(location.search);
 if (q.get('light')) ui.setLight(q.get('light'));
 if (q.get('tab')) { ui.openPanel(); ui.setTab(q.get('tab')); }

@@ -67,6 +67,7 @@ function emit(evt, data) {
 }
 
 export const state = {
+  townId: new URLSearchParams(location.search).get('town_id') || 'A',
   overview: null,
   spectatorMeta: null,
   redacted: false,
@@ -76,6 +77,17 @@ export const state = {
   events: [], // newest first
   newspaper: [],
   forum: [],
+  // Market & K-line (public read-only spectator market endpoints)
+  marketSummary: null,
+  marketSource: 'ALL',
+  marketCategory: 'ALL',
+  marketQuality: 'ALL',
+  klineItem: null,
+  klineQuality: 'ALL',
+  klineInterval: '1h',
+  klineData: null,
+  klineLoading: false,
+  klineError: null,
   local: { has_agent: false },
   me: null,
   localBlock: null,
@@ -132,6 +144,7 @@ async function pollOverview(force = false) {
     for (const [id, r] of prev) if (!next.has(id)) left.push(r);
   }
   state.overview = ov;
+  if (ov.town?.town_id) state.townId = ov.town.town_id;
   state.spectatorMeta = meta;
   state.redacted = redacted;
   state.residents = next;
@@ -196,6 +209,91 @@ async function pollForum(force = false) {
   const data = await getJSON(spectatorUrl('forum', force));
   state.forum = (data.posts || []).slice().sort((a, b) => toEpochSec(b.created_at) - toEpochSec(a.created_at));
   emit('forum', state.forum);
+}
+
+function marketApiUrl(subpath, params, forceNoCache = false) {
+  const base = String(CONFIG.apiBase || '').replace(/\/+$/, '');
+  const raw = `${base}/api/spectator/market/${subpath}?${params.toString()}`;
+  const ms = modeSpec();
+  return appendCacheParam(raw, ms.maxAgeSpec, forceNoCache);
+}
+
+let klineSeq = 0;
+
+export async function pollMarketSummary(force = false) {
+  if (CONFIG.apiStyle === 'static') return null;
+  const params = new URLSearchParams({
+    town_id: state.townId || 'A',
+    source: state.marketSource || 'ALL',
+  });
+  if (state.marketCategory && state.marketCategory !== 'ALL') {
+    params.set('category', state.marketCategory);
+  }
+  if (state.marketQuality && state.marketQuality !== 'ALL') {
+    params.set('quality_tier', state.marketQuality);
+  }
+  const data = await getJSON(marketApiUrl('summary', params, force));
+  state.marketSummary = data;
+  const items = data?.items || [];
+  if (!state.klineItem && items.length) {
+    state.klineItem = items[0].item_code;
+    state.klineQuality = items[0].quality_tier || 'ALL';
+    loadKline(state.klineItem, state.klineQuality, state.klineInterval).catch(() => {});
+  }
+  emit('market', data);
+  return data;
+}
+
+export async function loadKline(
+  itemCode = state.klineItem,
+  qualityTier = state.klineQuality,
+  interval = state.klineInterval,
+  { nocache = false } = {}
+) {
+  if (CONFIG.apiStyle === 'static') return null;
+  const code = itemCode || 'ORE';
+  state.klineItem = code;
+  state.klineQuality = qualityTier || 'ALL';
+  state.klineInterval = interval || '1h';
+  state.klineLoading = true;
+  state.klineError = null;
+  const seq = ++klineSeq;
+  emit('kline', state.klineData);
+  try {
+    const params = new URLSearchParams({
+      town_id: state.townId || 'A',
+      item_code: code,
+      quality_tier: state.klineQuality,
+      interval: state.klineInterval,
+      limit: '120',
+      source: state.marketSource || 'ALL',
+    });
+    const data = await getJSON(marketApiUrl('kline', params, nocache));
+    if (seq !== klineSeq) return state.klineData;
+    state.klineData = data;
+    return data;
+  } catch (err) {
+    if (seq === klineSeq) {
+      state.klineError = err.message || '加载 K 线失败';
+      console.warn('[store] kline fetch failed:', err.message);
+    }
+    return null;
+  } finally {
+    if (seq === klineSeq) {
+      state.klineLoading = false;
+      emit('kline', state.klineData);
+    }
+  }
+}
+
+export async function setMarketFilter({ source, category, quality } = {}) {
+  if (source !== undefined) state.marketSource = source;
+  if (category !== undefined) state.marketCategory = category;
+  if (quality !== undefined) state.marketQuality = quality;
+  await pollMarketSummary(true);
+  if (state.klineItem) {
+    await loadKline(state.klineItem, quality !== undefined ? quality : state.klineQuality, state.klineInterval, { nocache: true });
+  }
 }
 
 async function pollLocal(force = false) {
@@ -361,6 +459,10 @@ export async function refreshNow() {
   emit('syncing', true);
   const jobs = [pollOverview(true)];
   if (isTabVisible('feed')) jobs.push(pollEvents(true));
+  if (isTabVisible('market') && CONFIG.apiStyle !== 'static') {
+    jobs.push(pollMarketSummary(true));
+    if (state.klineItem) jobs.push(loadKline(state.klineItem, state.klineQuality, state.klineInterval, { nocache: true }));
+  }
   if (isTabVisible('forum')) jobs.push(pollForum(true));
   if (isTabVisible('rank') || isTabVisible('town')) jobs.push(pollLeaderboards(true));
   if (!CONFIG.disableLocal) {
@@ -417,6 +519,10 @@ export async function start() {
   loop(() => pollOverview(false), specMs, { critical: true });
   if (isTabVisible('rank') || isTabVisible('town')) {
     loop(() => pollLeaderboards(false), () => Math.max(slowMs(), pm.leaderboards ? Math.min(pm.leaderboards, slowMs()) : slowMs()));
+  }
+  if (isTabVisible('market') && CONFIG.apiStyle !== 'static') {
+    loop(() => pollMarketSummary(false), slowMs);
+    loop(() => (state.klineItem ? loadKline(state.klineItem, state.klineQuality, state.klineInterval) : Promise.resolve()), () => Math.max(30000, slowMs()));
   }
   if (isTabVisible('news')) {
     loop(() => pollNewspaper(false), () => Math.max(60000, slowMs() * 2));

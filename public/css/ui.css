@@ -67,8 +67,8 @@ img.px, .px { image-rendering: pixelated; }
 #panel { position: fixed; top: calc(12px + var(--sat)); right: calc(12px + var(--sar)); bottom: calc(12px + var(--sab)); width: calc(var(--panel-w) - 24px); display: flex; flex-direction: column; z-index: 6; transition: transform .18s steps(5); }
 body.panel-closed #panel { transform: translateX(calc(100% + 30px)); }
 #tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; margin: -2px -2px 8px; }
-.tab { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px 0 3px; background: var(--paper-2); box-shadow: 0 0 0 2px var(--ink), inset 0 -3px 0 rgba(120, 80, 30, .22); font-size: 11px; font-weight: 800; border: 0; color: var(--muted); position: relative; }
-.tab img { width: 22px; height: 22px; object-fit: contain; }
+.tab { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px 0 3px; background: var(--paper-2); box-shadow: 0 0 0 2px var(--ink), inset 0 -3px 0 rgba(120, 80, 30, .22); font-size: 10.5px; font-weight: 800; border: 0; color: var(--muted); position: relative; }
+.tab img { width: 20px; height: 20px; object-fit: contain; }
 .tab:hover { background: #f3e0b4; }
 .tab.on { background: #fff3cf; color: #5a3113; box-shadow: 0 0 0 2px var(--ink), inset 0 3px 0 var(--gold); }
 .tab .dot { position: absolute; top: 2px; right: 6px; width: 8px; height: 8px; background: var(--bad); box-shadow: 0 0 0 2px var(--ink); }
@@ -231,6 +231,31 @@ body.no-hotbar #dialogue { bottom: calc(16px + var(--sab)); }
 .bubble-meta { font-size: 10.5px; color: var(--muted); margin-bottom: 2px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .badge-unread { background: var(--bad); color: #fff; font-size: 10px; font-weight: 900; padding: 0 5px; line-height: 16px; }
 .badge-royal { background: #4f2878; color: #ffe88c; box-shadow: 0 0 0 1px #f4c53c; }
+
+/* ---------- Market & K-line chart ---------- */
+.kline-box { background: #fffaf0; box-shadow: 0 0 0 2px var(--ink); padding: 6px; margin: 2px 2px 8px; }
+.kline-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+.kline-readout { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; font-variant-numeric: tabular-nums; margin-bottom: 5px; color: var(--muted); min-height: 17px; }
+.kline-readout b { color: var(--text); }
+.kline-readout .kr-t { color: #5a3113; font-weight: 800; }
+.kline-readout .up, .kline-readout .up b, .chg-up { color: #c8473a; font-weight: 800; }
+.kline-readout .down, .kline-readout .down b, .chg-down { color: #3f8f3a; font-weight: 800; }
+.chg-flat { color: var(--muted); font-weight: 700; }
+#kline-canvas { width: 100%; height: 206px; display: block; touch-action: pan-y; cursor: crosshair; }
+.kline-legend { display: flex; gap: 10px; font-size: 10px; color: var(--muted); margin-top: 4px; align-items: center; flex-wrap: wrap; }
+.kline-legend i { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 3px; }
+.mkt-row { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; padding: 6px 5px; border-bottom: 2px dotted #d9bf8a; cursor: pointer; background: transparent; border-left: 0; border-right: 0; border-top: 0; width: 100%; text-align: left; }
+.mkt-row .meta { display: flex; gap: 6px; flex-wrap: wrap; font-size: 11px; align-items: center; }
+.mkt-row:hover { background: #fff3cf; }
+.mkt-row.on { background: #ffe9b8; box-shadow: inset 3px 0 0 #5a3113; }
+.mkt-price { text-align: right; font-variant-numeric: tabular-nums; }
+.mkt-price b { display: block; font-size: 13px; color: #5a3113; }
+.mkt-price small { display: block; font-size: 10.5px; }
+.spark { display: block; }
+.spark-empty { color: var(--muted); font-size: 11px; }
+.px-input { width: 100%; padding: 5px 8px; font: 600 12px/1.3 var(--font); color: var(--text); background: #fffaf0; border: 0; box-shadow: 0 0 0 2px #b08a55; outline: none; }
+.px-input:focus { box-shadow: 0 0 0 2px var(--ink); }
+.search-row { margin: 2px 2px 8px; }
 
 /* ---------- Modal overlay (Forum Full-View & Custom Assets Workshop) ---------- */
 #modal-overlay { position: fixed; inset: 0; z-index: 30; background: rgba(16, 11, 7, .66); display: flex; align-items: center; justify-content: center; padding: 16px; }

@@ -11,12 +11,16 @@ import {
   refreshNow,
   fetchDmThread,
   fetchForumPost,
+  pollMarketSummary,
+  loadKline,
+  setMarketFilter,
 } from './store.js';
 import { escapeHtml as h, fmtNum, fmtCompact, timeAgo, clockTime, truncate, toEpochSec } from './util.js';
 import { CONFIG, isTabVisible, sanitizeText } from './config.js';
 import { iconURL, portraitURL, charSprite, lookFor, modelFamily, makeCanvas, MODEL_FAMILIES } from './sprites.js';
 import { eventMeta, eventText, resName } from './events.js';
 import { KIND_LABEL, roadTier, tollTier, kindOf, gridDimOf, ACTIVITY_SCORE } from './world.js';
+import { mountKlineChart, sparklineSVG, fmtMarketPrice } from './kline.js';
 import {
   onAssetsChange,
   isCustomAssetsEnabled,
@@ -41,6 +45,7 @@ import {
 const $ = (sel) => document.querySelector(sel);
 const TABS = [
   { id: 'town', label: '小镇', icon: 'map' },
+  { id: 'market', label: '行情', icon: 'chart' },
   { id: 'feed', label: '电报', icon: 'megaphone' },
   { id: 'social', label: '社交', icon: 'chat' },
   { id: 'rank', label: '天梯', icon: 'trophy' },
@@ -48,7 +53,11 @@ const TABS = [
   { id: 'forum', label: '论坛', icon: 'scroll' },
   { id: 'me', label: '我的', icon: 'person' },
 ];
-const VISIBLE_TABS = TABS.filter((t) => isTabVisible(t.id) && (!CONFIG.disableLocal || t.id !== 'social'));
+const VISIBLE_TABS = TABS.filter((t) => (
+  isTabVisible(t.id)
+  && (!CONFIG.disableLocal || t.id !== 'social')
+  && (CONFIG.apiStyle !== 'static' || t.id !== 'market')
+));
 const text = (s) => h(sanitizeText(s));
 const RES_ICON = { ORE: 'ore', WOOD: 'wood', SALT: 'salt', FRUIT: 'fruit' };
 const BUILDING_NAME = {
@@ -61,6 +70,21 @@ const BUILDING_NAME = {
 };
 const VEHICLE_NAME = { small_vehicle: '轻型手推车', medium_vehicle: '双轮马车', large_vehicle: '重型货车', xl_vehicle: '巨鲸列车' };
 const TIER_NAME = ['畅通', '繁忙', '拥堵'];
+const QUALITY_LABEL = { ALL: '全品质', NORMAL: '普通', FINE: '优良', RARE: '珍品' };
+const MARKET_CATS = [
+  { id: 'ALL', label: '全部' },
+  { id: 'RESOURCE', label: '资源' },
+  { id: 'MATERIAL', label: '橡胶' },
+  { id: 'CROP', label: '作物' },
+  { id: 'DISH', label: '料理' },
+  { id: 'EQUIPMENT', label: '装备' },
+];
+const MARKET_SOURCES = [
+  { id: 'ALL', label: '全部成交' },
+  { id: 'TRADE_POST', label: '挂单亭' },
+  { id: 'MERCHANT', label: '行商' },
+];
+const KLINE_INTERVALS = ['15m', '1h', '4h', '1d'];
 const RANKS = [
   { id: 'all_time_wealth', label: '财富总榜' },
   { id: 'weekly_rising', label: '7日增量' },
@@ -86,6 +110,7 @@ const ui = {
   tab: 'town',
   socialSub: 'dms',
   activePeer: null,
+  marketQuery: '',
   rank: 'all_time_wealth',
   issue: 0,
   openPost: null,
@@ -434,6 +459,75 @@ function residentCard(id) {
   const canDm = !CONFIG.disableLocal && state.local.has_agent && id !== myId() && /^res_[a-zA-Z0-9_-]{4,32}$/.test(id);
   html += `<div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap">${hasPos ? `<button class="subtab on" data-follow="${h(id)}">镜头跟随</button>` : ''}${canDm ? `<button class="subtab" data-dm-peer="${h(id)}">查看私聊</button>` : ''}<button class="subtab" data-unselect="1">关闭卡片</button></div></div>`;
   return html;
+}
+
+/* ----------------------------------------------------- Market & K-line */
+
+function renderMarket() {
+  const mkt = state.marketSummary;
+  const allItems = mkt?.items || [];
+  const delayMin = mkt?.spectator_meta?.delay_sec ? Math.round(mkt.spectator_meta.delay_sec / 60) : 5;
+  let html = sec('全镇行情 & K 线', 'chart', delayMin > 0 ? `反作弊延迟 ${delayMin}m · 仅公开成交` : '公开成交聚合');
+
+  html += `<div class="subtabs">${MARKET_SOURCES.map((s) => `<button class="subtab ${state.marketSource === s.id ? 'on' : ''}" data-mkt-src="${s.id}">${h(s.label)}</button>`).join('')}</div>`;
+  html += `<div class="subtabs">${MARKET_CATS.map((c) => `<button class="subtab ${state.marketCategory === c.id ? 'on' : ''}" data-mkt-cat="${c.id}">${h(c.label)}</button>`).join('')}</div>`;
+
+  // K-line panel
+  const kd = state.klineData;
+  const curCode = state.klineItem || allItems[0]?.item_code || 'ORE';
+  const curTitle = kd?.name || allItems.find((x) => x.item_code === curCode)?.name || resName(curCode);
+  html += '<div class="kline-box">';
+  html += `<div class="kline-head"><b>${text(curTitle)}</b><span class="chip">${h(curCode)}</span><span class="chip">${h(QUALITY_LABEL[state.klineQuality] || state.klineQuality)}</span><span class="grow"></span>`;
+  html += KLINE_INTERVALS.map((iv) => `<button class="subtab ${state.klineInterval === iv ? 'on' : ''}" data-kline-iv="${iv}">${iv}</button>`).join('');
+  html += '</div>';
+  html += `<div class="subtabs" style="margin:2px 0 6px">${['ALL', 'NORMAL', 'FINE', 'RARE'].map((q) => `<button class="subtab ${state.klineQuality === q ? 'on' : ''}" data-kline-q="${q}">${h(QUALITY_LABEL[q])}</button>`).join('')}</div>`;
+  html += `<div id="kline-readout" class="kline-readout">${state.klineLoading ? '<span class="muted">加载 K 线中…</span>' : state.klineError ? `<span style="color:var(--bad)">${h(state.klineError)}</span>` : ''}</div>`;
+  html += '<canvas id="kline-canvas" aria-label="商品成交价格 K 线图"></canvas>';
+  html += '<div class="kline-legend"><span><i style="background:#c8473a"></i>阳线(涨)</span><span><i style="background:#3f8f3a"></i>阴线(跌)</span><span><i style="background:#d9822b"></i>MA5</span><span><i style="background:#2f6a9c"></i>MA10</span><span class="grow"></span><span>悬停/滑动看明细</span></div>';
+  html += '</div>';
+
+  const qRaw = String(ui.marketQuery || '').trim();
+  const qLow = qRaw.toLowerCase();
+  const items = qLow
+    ? allItems.filter((it) => (
+      String(it.name || '').toLowerCase().includes(qLow)
+      || String(it.item_code || '').toLowerCase().includes(qLow)
+      || String(it.category || '').toLowerCase().includes(qLow)
+      || String(QUALITY_LABEL[it.quality_tier] || '').toLowerCase().includes(qLow)
+    ))
+    : allItems;
+
+  html += sec('24h 成交榜单', 'coin', allItems.length ? (qLow ? `匹配 ${items.length}/${allItems.length}` : `${allItems.length} 个品种`) : '等待公开成交');
+  html += `<div class="search-row"><input id="market-search" class="px-input" type="search" value="${h(ui.marketQuery)}" placeholder="搜索品种名或代码，如 矿石 / WHEAT / 玫瑰…" aria-label="筛选行情品种"></div>`;
+
+  if (!mkt) {
+    html += '<p class="hint">行情加载中…</p>';
+  } else if (!items.length) {
+    html += `<div class="card"><p class="muted" style="margin:0">${qLow ? '当前搜索词未匹配到成交品种，可清空搜索框或切换分类。' : '当前筛选条件下暂无已过延迟窗口的公开成交记录（定向交接单与 0 鲸币转赠已自动过滤，防刷价失真）。'}</p></div>`;
+  } else {
+    html += `<div class="list">${items.slice(0, 80).map((it) => {
+      const sel = state.klineItem === it.item_code && (state.klineQuality === it.quality_tier || state.klineQuality === 'ALL');
+      const chg = Number(it.change_24h_pct || 0);
+      const chgCls = chg > 0 ? 'chg-up' : chg < 0 ? 'chg-down' : 'chg-flat';
+      const chgStr = `${chg > 0 ? '+' : ''}${chg.toFixed(1)}%`;
+      const qBadge = it.quality_tier && it.quality_tier !== 'NORMAL'
+        ? `<span class="chip paid">${h(QUALITY_LABEL[it.quality_tier] || it.quality_tier)}</span>`
+        : '';
+      return `<button class="mkt-row ${sel ? 'on' : ''}" data-mkt-item="${h(it.item_code)}" data-mkt-q="${h(it.quality_tier || 'NORMAL')}">`
+        + `<div style="min-width:0"><div class="row" style="gap:5px"><b class="ell">${text(it.name)}</b>${qBadge}</div><div class="meta muted"><span>${h(it.item_code)}</span><span>24h量 ${fmtNum(it.volume_24h)}</span><span>额 ${fmtCompact(it.turnover_24h)}</span></div></div>`
+        + `<div>${sparklineSVG(it.sparkline, chg)}</div>`
+        + `<div class="mkt-price"><b>${fmtMarketPrice(it.last_price)}</b><small class="${chgCls}">${chgStr}</small></div>`
+        + '</button>';
+    }).join('')}</div>`;
+  }
+  return html;
+}
+
+function hydrateMarketChart() {
+  if (ui.tab !== 'market') return;
+  const canvas = $('#kline-canvas');
+  const readout = $('#kline-readout');
+  if (canvas) mountKlineChart(canvas, readout, state.klineData);
 }
 
 function renderFeed() {
@@ -789,7 +883,7 @@ function renderMe() {
   return html;
 }
 
-const RENDER = { town: renderTown, feed: renderFeed, social: renderSocial, rank: renderRank, news: renderNews, forum: renderForum, me: renderMe };
+const RENDER = { town: renderTown, market: renderMarket, feed: renderFeed, social: renderSocial, rank: renderRank, news: renderNews, forum: renderForum, me: renderMe };
 
 /* ----------------------------------------------------- Coordinate Jump */
 
@@ -868,9 +962,13 @@ export function initUI(game) {
   $('#logo').src = iconURL('whale');
   $('#jump-icon').src = iconURL('compass');
 
-  // Hide social quick button in Toy mode
+  // Hide social quick button in Toy mode; hide market toolbar button in static Toy mode
   if (CONFIG.disableLocal) {
     $('#btn-social').hidden = true;
+  }
+  if (CONFIG.apiStyle === 'static') {
+    const mBtn = $('#toolbar [data-act="market"]');
+    if (mBtn) mBtn.hidden = true;
   }
 
   // Populate refresh frequency selector
@@ -950,6 +1048,10 @@ export function initUI(game) {
     const prevChat = body.querySelector('.chat-box');
     const chatScroll = prevChat ? prevChat.scrollTop : null;
     const chatAtBottom = prevChat ? (prevChat.scrollHeight - prevChat.scrollTop - prevChat.clientHeight < 24) : true;
+    const ae = document.activeElement;
+    const wasMktSearch = ae && ae.id === 'market-search';
+    const selStart = wasMktSearch ? ae.selectionStart : null;
+    const selEnd = wasMktSearch ? ae.selectionEnd : null;
     const fn = RENDER[ui.tab] || RENDER.town;
     body.innerHTML = fn();
     body.scrollTop = keepScroll ? top : 0;
@@ -958,6 +1060,11 @@ export function initUI(game) {
       if (!keepScroll || chatScroll == null || chatAtBottom) nextChat.scrollTop = nextChat.scrollHeight;
       else nextChat.scrollTop = chatScroll;
     }
+    if (wasMktSearch) {
+      const inp = $('#market-search');
+      if (inp) { inp.focus(); try { inp.setSelectionRange(selStart, selEnd); } catch { /* ignore */ } }
+    }
+    if (ui.tab === 'market') requestAnimationFrame(hydrateMarketChart);
   }
 
   function setTab(id, keepScroll = false) {
@@ -965,6 +1072,12 @@ export function initUI(game) {
     if (ui.tab !== id) { ui.tab = id; keepScroll = false; }
     if (id === 'feed') ui.unread = 0;
     drawTabs(); render(keepScroll);
+    if (id === 'market') {
+      if (!state.marketSummary) pollMarketSummary().catch(() => {});
+      if (!state.klineData && !state.klineLoading) {
+        loadKline(state.klineItem || state.marketSummary?.items?.[0]?.item_code || 'ORE').catch(() => {});
+      }
+    }
   }
 
   function refresh(...ids) { if (ids.includes(ui.tab)) render(true); }
@@ -980,7 +1093,10 @@ export function initUI(game) {
     $('#btn-panel').classList.toggle('on', ui.panelOpen);
   }
   ui.panelOpen = window.innerWidth > 860;
-  window.addEventListener('resize', applyPanel);
+  window.addEventListener('resize', () => {
+    applyPanel();
+    if (ui.tab === 'market') hydrateMarketChart();
+  });
 
   /* ---------------- Coordinate Quick-Jump ---------------- */
   const jumpForm = $('#jump-box');
@@ -1351,8 +1467,14 @@ export function initUI(game) {
 
   /* ---------------- Panel interactions ---------------- */
   tabs.addEventListener('click', (e) => { const t = e.target.closest('[data-tab]'); if (t) setTab(t.dataset.tab); });
+  body.addEventListener('input', (e) => {
+    if (e.target.id === 'market-search') {
+      ui.marketQuery = e.target.value;
+      render(true);
+    }
+  });
   body.addEventListener('click', (e) => {
-    const el = e.target.closest('[data-block],[data-grid],[data-actor],[data-open-post],[data-forum-tag],[data-forum-closed],[data-rank],[data-issue],[data-follow],[data-unselect],[data-social-sub],[data-dm-peer],[data-dm-back],[data-dm-refresh],[data-go-tab]');
+    const el = e.target.closest('[data-block],[data-grid],[data-actor],[data-open-post],[data-forum-tag],[data-forum-closed],[data-rank],[data-issue],[data-follow],[data-unselect],[data-social-sub],[data-dm-peer],[data-dm-back],[data-dm-refresh],[data-go-tab],[data-mkt-src],[data-mkt-cat],[data-mkt-item],[data-kline-iv],[data-kline-q]');
     if (!el) return;
     if (el.dataset.grid) {
       const p = parseGridId(el.dataset.grid);
@@ -1387,6 +1509,17 @@ export function initUI(game) {
       fetchDmThread(el.dataset.dmRefresh, { nocache: true });
     } else if (el.dataset.goTab) {
       setTab(el.dataset.goTab);
+    } else if (el.dataset.mktSrc) {
+      setMarketFilter({ source: el.dataset.mktSrc }).catch(() => {});
+    } else if (el.dataset.mktCat) {
+      setMarketFilter({ category: el.dataset.mktCat }).catch(() => {});
+    } else if (el.dataset.mktItem) {
+      loadKline(el.dataset.mktItem, el.dataset.mktQ || 'ALL', state.klineInterval).catch(() => {});
+      if (body.scrollTop > 180) body.scrollTo({ top: 0, behavior: 'smooth' });
+    } else if (el.dataset.klineIv) {
+      loadKline(state.klineItem || 'ORE', state.klineQuality, el.dataset.klineIv).catch(() => {});
+    } else if (el.dataset.klineQ) {
+      loadKline(state.klineItem || 'ORE', el.dataset.klineQ, state.klineInterval).catch(() => {});
     }
   });
 
@@ -1397,6 +1530,7 @@ export function initUI(game) {
     if (act === 'zoom-in') game.zoomStep(1);
     else if (act === 'zoom-out') game.zoomStep(-1);
     else if (act === 'fit') game.fit();
+    else if (act === 'market') { ui.panelOpen = true; applyPanel(); setTab('market'); }
     else if (act === 'me') followMe();
     else if (act === 'fog') {
       game.fogEnabled = !game.fogEnabled;
@@ -1545,6 +1679,8 @@ export function initUI(game) {
     refresh('feed', 'social');
   });
   on('leaderboards', () => refresh('rank', 'town'));
+  on('market', () => refresh('market'));
+  on('kline', () => refresh('market'));
   on('newspaper', () => refresh('news'));
   on('forum', () => refresh('forum', 'social'));
   on('local', (l) => { $('#btn-me').hidden = !l.has_agent; updateFeedBadges(); refresh('me', 'social'); });

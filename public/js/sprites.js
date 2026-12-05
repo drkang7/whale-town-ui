@@ -935,6 +935,7 @@ const ICONS = {
   compass: ['...kkkkkk...', '..kcckkcck..', '.kcckrrkcck.', 'kcckrrrrkcck', 'kckcckkcckck', 'kcckbbbbkcck', '.kcckbbkcck.', '..kcckkcck..', '...kkkkkk...', '............', '............'],
   palette: ['...kkkkkk...', '..kcccccck..', '.kcrccgccck.', 'kccbccpcccck', 'kccncccckcck', 'kcccckkcccck', '.kcccccccck.', '..kkkkkkkk..', '............', '............', '............'],
   crown: ['............', '..k..kk..k..', '.kgkkLLkkgk.', '.kggggggggk.', '.kgbgLLgbgk.', '.kggggggggk.', '.kGGGGGGGGk.', '..kkkkkkkk..', '............', '............', '............'],
+  chart: ['............', '.k........k.', '.k...k..r.k.', '.k..knk.rk..', '.k.k.nkrrk..', '.k.k.nkrrk..', '.k.k.nk.rk..', '.krr..k..k..', '.krr........', '.kkkkkkkkkk.', '............'],
 };
 
 /* ------------------------------------------------------------- registry */

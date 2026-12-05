@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import mimetypes
 import os
@@ -24,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,12 +40,22 @@ SPECTATOR = {
     "/api/spectator/events": 10,
     "/api/spectator/newspaper": 60,
     "/api/spectator/forum": 30,
+    "/api/spectator/market/summary": 20,
+    "/api/spectator/market/kline": 20,
 }
 PUBLIC_PASSTHROUGH = {"/rules": 300, "/recipes": 300}
-ALLOWED_QUERY_PARAMS = {"town_id", "limit"}
+ALLOWED_QUERY_PARAMS = {
+    "town_id",
+    "limit",
+    "source",
+    "category",
+    "quality_tier",
+    "item_code",
+    "interval",
+}
 MIN_CACHE_TTL = 1.0
 MAX_CACHE_TTL = 300.0
-MAX_CACHE_ENTRIES = 128
+MAX_CACHE_ENTRIES = 256
 
 PEER_RE = re.compile(r"^res_[a-zA-Z0-9_-]{4,32}$")
 POST_ID_RE = re.compile(r"^fp_[a-zA-Z0-9_-]{4,32}$")
@@ -117,6 +129,21 @@ class Config:
             return {}
 
 
+def _maybe_gunzip(raw: bytes, headers=None) -> bytes:
+    enc = ""
+    if headers is not None:
+        try:
+            enc = str(headers.get("Content-Encoding") or "").lower()
+        except Exception:
+            enc = ""
+    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+        try:
+            return gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error):
+            return raw
+    return raw
+
+
 def upstream_get(path, query, ttl, token=None):
     key = f"{'auth' if token else 'pub'}:{path}?{query}"
     now = time.time()
@@ -125,15 +152,19 @@ def upstream_get(path, query, ttl, token=None):
         if hit and now - hit[0] < ttl:
             return hit[1], hit[2]
     url = Config.upstream + path + (f"?{query}" if query else "")
-    headers = {"Accept": "application/json", "User-Agent": "whale-town-pixel-ui/1.0"}
+    headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "User-Agent": "whale-town-pixel-ui/1.0",
+    }
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            status, body = resp.status, resp.read()
+            status, body = resp.status, _maybe_gunzip(resp.read(), getattr(resp, "headers", None))
     except urllib.error.HTTPError as exc:
-        status, body = exc.code, exc.read()
+        status, body = exc.code, _maybe_gunzip(exc.read(), getattr(exc, "headers", None))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         with _cache_lock:
             stale = _cache.get(key)

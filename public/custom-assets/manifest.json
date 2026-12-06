@@ -60,6 +60,19 @@
       "chromaKey": "none",
       "showAsShowcase": true,
       "glowColor": "255,195,65"
+    },
+    "A:3,3:7,6": {
+      "label": "混元白鲸·苦难者纪念碑",
+      "subtitle": "鲸落，还给海 · 愿鲸鲸小镇再无苦难者 · 立碑 2026-12-06 (A:3,3:7,6)",
+      "owner": "喷泉灯塔联席共建",
+      "image": "custom-assets/hunyuan-white-whale-memorial.png",
+      "fallbackSprite": "dukePalace",
+      "targetWidth": 112,
+      "scale": 1.0,
+      "anchorYOffset": 4,
+      "chromaKey": "none",
+      "showAsShowcase": true,
+      "glowColor": "175,205,230"
     }
   },
   "blocks": {},

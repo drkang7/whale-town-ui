@@ -125,9 +125,21 @@ export function closeOverlay(owner) {
   setPageInert(false, session);
   try { session.cleanup?.(); } catch (err) { console.error(tag(session.owner), 'overlay cleanup failed', err); }
   session.body.remove(); // also stops an iframe
-  try { session.onClose?.(); } catch (err) { console.error(tag(session.owner), 'overlay onClose failed', err); }
+  // Focus goes back before onClose, so an overlay that onClose opens keeps the focus it takes.
   if (session.restoreFocus?.isConnected) session.restoreFocus.focus({ preventScroll: true });
+  try { session.onClose?.(); } catch (err) { console.error(tag(session.owner), 'overlay onClose failed', err); }
   return true;
+}
+
+// Close whatever is open before a new overlay takes the screen. The old overlay's cleanup or
+// onClose may itself open an overlay; the newer request wins, so close that one as well (it gets
+// its own cleanup and onClose too), but give up rather than loop forever.
+const MAX_REPLACED = 5;
+function closeForReplacement() {
+  for (let i = 0; current; i++) {
+    if (i === MAX_REPLACED) throw new Error('openOverlay：旧浮层的关闭回调一直在打开新浮层');
+    closeOverlay();
+  }
 }
 
 // openOverlay({ title, subtitle, url | mount, onKey, onClose, owner }) -> { close(), setTitle(title, subtitle), open }
@@ -140,7 +152,7 @@ export function openOverlay({ title = '', subtitle = '', url, mount, onKey, onCl
   const hasUrl = url !== undefined && url !== null && url !== '';
   if (hasUrl === (typeof mount === 'function')) throw new Error('openOverlay 需要 url 或 mount(el) 二选一');
   const u = hasUrl ? checkFrameUrl(url) : null;
-  closeOverlay(); // one at a time; the previous overlay still gets its cleanup and onClose
+  closeForReplacement(); // one at a time; replaced overlays still get their cleanup and onClose
   ensureOverlay();
 
   let body;

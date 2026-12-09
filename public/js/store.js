@@ -55,13 +55,47 @@ export const state = {
   marketError: null,
 };
 
-async function getJSON(path) {
-  const res = await fetch(path, {
-    headers: { Accept: 'application/json' },
-    cache: CONFIG.fetchCache || 'no-store',
-  });
-  if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
-  return res.json();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let authCooldownUntil = 0;
+
+function parseRetryAfter(res, data) {
+  const hdr = Number(res.headers?.get?.('Retry-After'));
+  if (Number.isFinite(hdr) && hdr > 0) return Math.min(30, hdr);
+  const e = data?.error;
+  const raw = data?.retry_after_sec ?? data?.retry_after ?? (e && typeof e === 'object' ? (e.retry_after_sec ?? e.retry_after) : null);
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) return Math.min(30, n);
+  const msg = typeof e === 'string' ? e : (e?.message || data?.message || '');
+  const m = String(msg).match(/请等待\s*(\d+(?:\.\d+)?)\s*秒/);
+  if (m) return Math.min(30, Number(m[1]));
+  return 0;
+}
+
+async function getJSON(path, { retry429 = 0, trackAuthCooldown = false } = {}) {
+  const isLocalAuth = trackAuthCooldown || (path.startsWith('/local/') && !path.startsWith('/local/status') && !path.startsWith('/local/journal'));
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(path, {
+      headers: { Accept: 'application/json' },
+      cache: CONFIG.fetchCache || 'no-store',
+    });
+    if (res.ok) return res.json();
+    const data = await res.json().catch(() => ({}));
+    const retryAfter = res.status === 429 ? (parseRetryAfter(res, data) || 3) : 0;
+    if (res.status === 429 && isLocalAuth) {
+      authCooldownUntil = Math.max(authCooldownUntil, Date.now() + retryAfter * 1000);
+    }
+    if (res.status === 429 && attempt < retry429) {
+      await sleep(Math.min(2500, Math.max(800, retryAfter * 1000)));
+      continue;
+    }
+    const e = data?.error;
+    const detail = typeof e === 'string' ? e : (e?.message || e?.code || '');
+    const err = new Error(detail ? `${path} -> HTTP ${res.status} (${detail})` : `${path} -> HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = typeof e === 'string' ? e : (e?.code || '');
+    if (retryAfter) err.retryAfter = retryAfter;
+    throw err;
+  }
 }
 
 let seenEventId = 0;
@@ -210,7 +244,7 @@ const refreshFloor = () => (refreshMode === 'std' ? 0 : Number(refreshMode) * 10
 export const getRefreshMode = () => refreshMode;
 
 const loops = new Set();
-function loop(fn, everyMs, { critical = false, slowable = true } = {}) {
+function loop(fn, everyMs, { critical = false, slowable = true, localAuth = false } = {}) {
   let failures = 0, timer = 0, busy = false, stopped = false;
   const delay = () => {
     const base = typeof everyMs === 'function' ? everyMs() : everyMs;
@@ -220,14 +254,23 @@ function loop(fn, everyMs, { critical = false, slowable = true } = {}) {
   const tick = async () => {
     if (stopped || busy) return;
     if (document.hidden && (CONFIG.pauseWhenHidden || !critical)) { schedule(delay()); return; }
+    if (localAuth && Date.now() < authCooldownUntil) {
+      schedule(Math.max(1000, authCooldownUntil - Date.now() + 250));
+      return;
+    }
     busy = true;
+    let waitMs = 0;
     try { await fn(); failures = 0; } catch (err) {
       failures++;
-      if (critical && failures >= 2) setOnline(false);
+      if (err?.status === 429) {
+        waitMs = Math.max(delay() * Math.min(4, 1 + failures), (err.retryAfter || 5) * 1000);
+      } else if (critical && failures >= 2) {
+        setOnline(false);
+      }
       if (failures <= 2) console.warn('[store]', err.message);
     }
     busy = false;
-    schedule(delay() * Math.min(4, 1 + failures));
+    schedule(waitMs || delay() * Math.min(4, 1 + failures));
   };
   const entry = {
     now() { if (!busy && !stopped) { clearTimeout(timer); failures = 0; tick(); } },
@@ -291,7 +334,7 @@ export async function loadKline(code, tier, interval) {
   if (hit && Date.now() - hit.at < 60000) return hit.data;
   const qs = new URLSearchParams({ item_code: code, interval, limit: '120' });
   if (tier && tier !== 'ALL') qs.set('quality_tier', tier);
-  const data = await getJSON(marketUrl('kline', qs.toString()));
+  const data = await getJSON(marketUrl('kline', qs.toString()), { retry429: 1 });
   klineCache.set(key, { at: Date.now(), data });
   if (klineCache.size > 40) klineCache.delete(klineCache.keys().next().value);
   return data;
@@ -299,14 +342,7 @@ export async function loadKline(code, tier, interval) {
 
 // Replies to a forum post, read through the local agent (server.py /local/forum-replies).
 export async function loadForumReplies(postId) {
-  const res = await fetch(`/local/forum-replies?id=${encodeURIComponent(postId)}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const e = data?.error;
-    const err = new Error((typeof e === 'string' ? e : e?.message || e?.code) || `HTTP ${res.status}`);
-    err.status = res.status;
-    throw err;
-  }
+  const data = await getJSON(`/local/forum-replies?id=${encodeURIComponent(postId)}`, { retry429: 1, trackAuthCooldown: true });
   return Array.isArray(data) ? data : (data.replies || data.items || []);
 }
 
@@ -361,9 +397,9 @@ export async function start() {
     loop(pollMarket, pm.market || 60000);
   }
   if (!CONFIG.disableLocal) {
-    loop(pollLocal, 5000);
-    loop(pollLocalBlock, 8000);
-    loop(pollOrders, 30000);
+    loop(pollLocal, pm.localMe || 10000, { localAuth: true });
+    loop(pollLocalBlock, pm.localBlock || 15000, { localAuth: true });
+    loop(pollOrders, pm.localOrders || 45000, { localAuth: true });
     loop(pollJournal, 3000, { slowable: false }); // local file, no network
   }
 }

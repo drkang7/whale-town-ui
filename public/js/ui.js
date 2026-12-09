@@ -294,18 +294,32 @@ function renderNews() {
   return html;
 }
 
-// post_id -> { loading } | { list } | { error }; filled on demand through the local agent
+// post_id -> { loading?, list?, error? }; filled on demand through the local agent
 const forumReplies = new Map();
 const canLoadReplies = () => !CONFIG.disableLocal && !!state.local?.has_agent;
+
+function formatReplyError(err) {
+  if (err?.status === 429) {
+    const wait = Math.max(1, Math.ceil(Number(err.retryAfter) || 3));
+    return `请求过于频繁（HTTP 429），请约 ${wait} 秒后重试`;
+  }
+  if (err?.status === 403 || err?.status === 402) return '付费帖要先解锁才能看回复';
+  if (err?.status === 404 && err?.code === 'NO_LOCAL_AGENT') return '未检测到本机凭证，仅观战预览';
+  return '回复暂时加载失败';
+}
 
 function repliesHtml(p) {
   if (!(p.reply_count > 0) || !canLoadReplies()) return '';
   const r = forumReplies.get(p.post_id);
   if (!r) return `<button class="subtab reply-load" data-load-replies="${h(p.post_id)}">加载 ${fmtNum(p.reply_count)} 条回复</button>`;
-  if (r.loading) return '<p class="hint">回复加载中…</p>';
-  if (r.error) return `<p class="hint">${h(r.error)} <button class="link" data-load-replies="${h(p.post_id)}">重试</button></p>`;
-  if (!r.list.length) return '<p class="hint">暂时还没有可见的回复。</p>';
-  return `<div class="replies">${r.list.map((rp) => `<div class="reply"><div class="meta">${actorLink(rp.author_id, rp.author_nickname || '居民')}${rp.created_at ? `<span>${timeAgo(rp.created_at)}</span>` : ''}</div><div class="reply-body">${text(rp.content || '')}</div></div>`).join('')}</div>`;
+  const hasList = Array.isArray(r.list) && r.list.length > 0;
+  const listHtml = hasList
+    ? `<div class="replies">${r.list.map((rp) => `<div class="reply"><div class="meta">${actorLink(rp.author_id, rp.author_nickname || '居民')}${rp.created_at ? `<span>${timeAgo(rp.created_at)}</span>` : ''}</div><div class="reply-body">${text(rp.content || '')}</div></div>`).join('')}</div>`
+    : '';
+  if (r.loading) return listHtml + '<p class="hint">回复加载中…</p>';
+  if (r.error) return listHtml + `<p class="hint">${h(r.error)} <button class="link" data-load-replies="${h(p.post_id)}">重试</button></p>`;
+  if (!hasList) return '<p class="hint">暂时还没有可见的回复。</p>';
+  return listHtml;
 }
 
 function renderForum() {
@@ -333,7 +347,14 @@ function renderForum() {
     const tagsHtml = (p.tags || []).map((t) => `<button class="chip tag-chip" data-forum-tag="${h(t)}">#${text(t)}</button>`).join('');
     const closedChip = closed ? `<span class="chip closed">已作废${p.closed_reason ? ` · ${text(truncate(p.closed_reason, 20))}` : ''}</span>` : '';
     const stats = `<span>👍 ${fmtNum(p.like_count || 0)}</span><span>💬 ${fmtNum(p.reply_count || 0)}</span>`;
-    const body = open ? (p.content ? `<div class="post-body">${text(p.content)}</div>` : `<div class="post-body muted">付费帖正文仅对解锁的居民可见（阅读价 ${fmtNum(p.read_price)} 鲸币）。</div>`) + repliesHtml(p) : '';
+    const postBody = p.content
+      ? `<div class="post-body">${text(p.content)}</div>`
+      : p.content_preview
+        ? `<div class="post-body">${text(p.content_preview)}</div>`
+        : paid
+          ? `<div class="post-body muted">付费帖正文仅对解锁的居民可见（阅读价 ${fmtNum(p.read_price)} 鲸币）。</div>`
+          : '<div class="post-body muted">（暂无正文）</div>';
+    const body = open ? postBody + repliesHtml(p) : '';
     return `<div class="item${closed ? ' closed-post' : ''}"><img class="ico px" src="${iconURL(paid ? 'coin' : 'scroll')}" alt=""><div class="grow" style="min-width:0"><button class="link" data-post="${h(p.post_id)}" style="text-decoration:none;color:inherit;display:block;width:100%"><b>${text(p.title)}</b></button><div class="meta"><span class="chip ${paid ? 'paid' : 'free'}">${paid ? `付费 ${fmtNum(p.read_price)}` : '免费'}</span>${closedChip}${tagsHtml}${actorLink(p.author_id, p.author_nickname)}<span>${timeAgo(p.created_at)}</span>${p.unlock_count ? `<span>解锁 ${p.unlock_count}</span>` : ''}${stats}</div>${body}</div></div>`;
   }).join('')}</div>`;
   return html;
@@ -515,7 +536,7 @@ function marketDetail(it) {
 function renderMarket() {
   const m = state.market;
   let html = sec('交易行情', 'chart', '近 24 小时公开成交');
-  if (!m) return html + `<p class="hint">${state.marketError ? '行情暂时拉取失败，稍后自动重试…' : '行情加载中…'}</p>`;
+  if (!m) return html + `<p class="hint">${state.marketError ? (state.marketError.includes('429') ? '行情请求过于频繁（HTTP 429），稍后自动重试…' : '行情暂时拉取失败，稍后自动重试…') : '行情加载中…'}</p>`;
   if (m.spectator_meta?.warming_up) return html + `<p class="hint">反作弊延迟行情预热中（约 ${fmtNum(m.spectator_meta.ready_in_sec || 300)} 秒）…</p>`;
   html += `<div class="subtabs">${[['ALL', '全部'], ...Object.entries(MK_CAT)].map(([id, label]) => `<button class="subtab ${ui.mkCat === id ? 'on' : ''}" data-mk-cat="${id}">${label}</button>`).join('')}</div>`;
   const sel = ui.mkItem && (m.items || []).find((it) => mkKey(it) === ui.mkItem);
@@ -554,8 +575,8 @@ export function initUI(game) {
       if (mkChart.key === key && mkChart.candles === candles && shown) return;
       mkChart.key = key; mkChart.candles = candles;
       if (canvas.isConnected) draw(candles);
-    } catch {
-      if (canvas.isConnected) draw([], 'K 线暂时拉取失败，稍后再试');
+    } catch (err) {
+      if (canvas.isConnected) draw([], err?.status === 429 ? 'K 线请求过于频繁，请稍后重试' : 'K 线暂时拉取失败，稍后再试');
     }
   }
   const AFTER = { market: hydrateMarket };
@@ -617,10 +638,12 @@ export function initUI(game) {
     const d = el.dataset;
     if (d.loadReplies) {
       const id = d.loadReplies;
-      forumReplies.set(id, { loading: true }); refresh('forum');
+      const prev = forumReplies.get(id);
+      if (prev?.loading) return;
+      forumReplies.set(id, { loading: true, list: prev?.list }); refresh('forum');
       loadForumReplies(id)
         .then((list) => forumReplies.set(id, { list }))
-        .catch((err) => forumReplies.set(id, { error: err.status === 403 || err.status === 402 ? '付费帖要先解锁才能看回复' : '回复暂时加载失败' }))
+        .catch((err) => forumReplies.set(id, { list: prev?.list, error: formatReplyError(err) }))
         .finally(() => refresh('forum'));
       return;
     }

@@ -131,10 +131,21 @@ h2.sec small { font-weight: 600; color: var(--muted); font-size: 11px; }
 .subtab.on { background: #5a3113; color: #fff3da; box-shadow: 0 0 0 2px var(--ink); }
 
 .rank { display: grid; grid-template-columns: 26px 26px 1fr auto; gap: 7px; align-items: center; padding: 5px 4px; border-bottom: 2px dotted #d9bf8a; }
+.rank.rank-rich { align-items: flex-start; padding: 7px 4px; }
+.rank.rank-landmark { align-items: flex-start; padding: 8px 4px; }
+.rank .ico { width: 24px; height: 24px; object-fit: contain; justify-self: center; margin-top: 1px; }
 .rank .n { font-weight: 900; text-align: center; color: var(--muted); }
 .rank .n.m1 { color: #c8922a; } .rank .n.m2 { color: #7f8894; } .rank .n.m3 { color: #a8623a; }
 .rank .v { text-align: right; font-weight: 900; font-variant-numeric: tabular-nums; }
 .rank .v small { display: block; font-weight: 600; color: var(--muted); font-size: 10px; }
+.rank-tabs { gap: 5px 4px; margin-bottom: 6px; }
+.rank-tabs .subtab { padding: 2px 7px; font-size: 11.5px; line-height: 1.45; }
+.rank-note { margin: 0 2px 6px; padding: 4px 7px; background: #fff6dc; box-shadow: 0 0 0 1px #d0b47c; font-size: 11px; line-height: 1.45; }
+.rank-title-btn { background: none; border: 0; padding: 0; font-weight: 900; color: #5a3113; text-align: left; cursor: pointer; max-width: 100%; }
+.rank-title-btn:hover { color: #2f6a9c; text-decoration: underline dotted; text-underline-offset: 2px; }
+.lm-plaque { margin-top: 3px; padding: 2px 6px; background: #fffaf0; box-shadow: inset 2px 0 0 #c9963b, 0 0 0 1px #d9bf8a; font-size: 11px; color: var(--text); word-break: break-word; overflow-wrap: anywhere; line-height: 1.4; }
+.lm-loc-btn { margin-top: 4px; padding: 1px 6px; font-size: 10.5px; }
+.rank-subline { margin-top: 2px; font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 
 .bar { height: 10px; background: #d9c08c; box-shadow: 0 0 0 2px var(--ink); position: relative; overflow: hidden; }
 .bar > i { position: absolute; inset: 0 auto 0 0; background: #6cbf48; box-shadow: inset 0 3px 0 rgba(255, 255, 255, .35), inset 0 -3px 0 rgba(0, 0, 0, .15); }
@@ -221,6 +232,10 @@ body.no-hotbar #dialogue { bottom: calc(16px + var(--sab)); }
 #coord-readout small { color: #e3cfa6; margin-left: 6px; font-weight: 600; }
 
 /* ---------- Social Inspector (DM chat bubbles, peers, inbox) ---------- */
+.social-head-tabs { align-items: center; }
+.social-refresh-btn { padding: 2px 8px; font-size: 11.5px; }
+.social-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 8px; margin: 2px 2px 8px; }
+.social-toolbar .subtab { padding: 2px 8px; font-size: 11.5px; }
 .peer-row { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: #fff6dc; box-shadow: 0 0 0 2px #c9a66b; padding: 6px 8px; margin: 2px 2px 6px; text-align: left; }
 .peer-row:hover { background: #fff0c4; box-shadow: 0 0 0 2px var(--ink); }
 .peer-row.active { background: #ffe9a8; box-shadow: 0 0 0 2px var(--ink), inset 0 0 0 2px var(--gold); }
@@ -356,3 +371,47 @@ body.no-hotbar #dialogue { bottom: calc(16px + var(--sab)); }
   #live-dot.on, .toast { animation: none; }
   #panel, #clock { transition: none; }
 }
+
+/* ---------- Live Pixel Expedition Theater ("⛵ 刷塔直播") ---------- */
+.hud-mini-btn.abyss { background: #1d5b79; box-shadow: 0 0 0 1px #58f6ff, inset 0 1px 0 rgba(186, 245, 255, .45); color: #e0fbff; }
+.hud-mini-btn.abyss.is-live { background: #b8293d; box-shadow: 0 0 0 1px #ffe066, inset 0 1px 0 rgba(255, 224, 102, .5); color: #fff6dc; }
+.exp-hud-live { display: inline-block; padding: 0 4px; margin-left: 2px; background: #ff2a55; color: #fff; font-size: 9.5px; line-height: 14px; font-weight: 900; box-shadow: 0 0 0 1px #1b120b; animation: blink 1.1s steps(2) infinite; }
+
+#exp-overlay { position: fixed; inset: 0; z-index: 35; background: rgba(8, 12, 24, .82); display: flex; align-items: center; justify-content: center; padding: 12px; }
+.exp-shell { width: min(1160px, 97vw); max-height: 95vh; display: flex; flex-direction: column; gap: 7px; padding: 4px; background: var(--paper); }
+.exp-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px; }
+.exp-brand { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.exp-brand b { font-size: 15px; font-weight: 900; color: #5a3113; }
+.exp-live-pill { padding: 2px 8px; font-size: 11.5px; font-weight: 900; background: #1e3a66; color: #e0f2fe; box-shadow: 0 0 0 2px var(--ink); white-space: nowrap; }
+.exp-live-pill.is-live { background: #c8233c; color: #fff6dc; animation: blink 1.2s steps(2) infinite; }
+.exp-select { background: #fffaf0; color: var(--text); border: 2px solid #9e7330; padding: 2px 6px; font: 700 12px var(--font); max-width: 260px; }
+.exp-hud-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.exp-san-wrap { display: inline-flex; align-items: center; gap: 6px; background: #26170c; color: #fff3da; padding: 2px 8px; box-shadow: 0 0 0 2px #1b120b; font-size: 12px; font-weight: 800; }
+.exp-san-track { width: 82px; height: 10px; background: #4a3323; box-shadow: 0 0 0 1px #1b120b; position: relative; overflow: hidden; }
+.exp-san-track > i { position: absolute; inset: 0 auto 0 0; background: #34d399; transition: width .35s ease-out; }
+.exp-loot-tray { display: inline-flex; align-items: center; gap: 5px; }
+.exp-loot-chip { padding: 1px 7px; font-size: 11.5px; font-weight: 800; background: #fff6dc; box-shadow: 0 0 0 2px #b08a55; color: #5a3113; }
+.exp-loot-chip.gem { background: #d6f7ff; box-shadow: 0 0 0 2px #2c88ad; color: #0f4c6b; }
+.exp-loot-chip.buff { background: #ffefc2; box-shadow: 0 0 0 2px #c8861e; color: #6e3a0a; }
+
+.exp-stage-wrap { position: relative; background: #081124; box-shadow: 0 0 0 3px var(--ink); overflow: hidden; }
+.exp-hd-canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; max-height: 70vh; cursor: pointer; background: #0a1428; image-rendering: auto; }
+.exp-pause-badge { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); background: rgba(15, 23, 42, .92); color: #ffe066; padding: 3px 12px; font-size: 12px; font-weight: 900; box-shadow: 0 0 0 2px #ffe066; pointer-events: none; white-space: nowrap; }
+.exp-ticker { position: absolute; left: 10px; right: 10px; bottom: 8px; background: rgba(10, 15, 30, .9); color: #fff6dc; padding: 5px 12px; font-size: 13px; font-weight: 800; box-shadow: 0 0 0 2px #b97a41; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.exp-standby { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: radial-gradient(ellipse at center, rgba(8, 20, 44, .55), rgba(4, 8, 20, .88)); padding: 16px; }
+.exp-standby-card { max-width: 520px; text-align: center; background: rgba(10, 18, 38, .94); color: #e0f2fe; padding: 16px 20px 18px; box-shadow: 0 0 0 2px #58f6ff, 0 0 0 5px #0b1730; }
+.exp-standby-title { display: block; font-size: 18px; font-weight: 900; color: #a5f3fc; margin-bottom: 6px; }
+.exp-standby-card p { margin: 0 0 8px; font-size: 13px; line-height: 1.6; font-weight: 700; }
+.exp-standby-card .exp-standby-hint { font-size: 12px; font-weight: 600; color: #94b8d8; }
+#exp-overlay .exp-standby-btn { margin-top: 6px; padding: 6px 14px; font-size: 13px; line-height: 20px; }
+
+.exp-beat-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 2px; }
+.exp-beat-pill { flex: 0 0 auto; border: 0; padding: 2px 7px; font-size: 11px; font-weight: 800; background: var(--paper-2); color: var(--muted); box-shadow: 0 0 0 1.5px #b08a55; white-space: nowrap; }
+.exp-beat-pill:hover { background: #ffe9a8; color: #3b2a1e; }
+.exp-beat-pill.on { background: #5a3113; color: #ffe88c; box-shadow: 0 0 0 2px var(--ink); }
+
+.exp-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 0 2px; }
+.exp-ctrl-group { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.exp-boss-btn { background: #b8293d !important; color: #fff6dc !important; }
+.hud-mini-btn.is-paused { background: #2d7a46 !important; color: #fff6dc !important; }
+.exp-node-badge { padding: 2px 8px; background: #26170c; color: #ffe88c; font-weight: 900; font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 2px #1b120b; }

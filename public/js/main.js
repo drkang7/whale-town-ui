@@ -5,6 +5,7 @@ import { fallbackOverview } from './world.js';
 import { resName } from './events.js';
 import { CONFIG } from './config.js';
 import { initCustomAssets } from './assets.js';
+import { ExpeditionTheater } from './expedition_theater.js';
 
 function fatal(msg) {
   const el = document.getElementById('fatal');
@@ -59,8 +60,27 @@ if (!state.overview) {
   ui.toast('暂时连不上鲸鲸小镇，先展示空岛地图，恢复后会自动同步', 8000);
 }
 
-// Deep links: ?block=3,0  ?grid=A:3,0:7,7  ?follow=me  ?light=day|night  ?tab=town|market|feed|social|rank|news|forum|me  ?zoom=2
+// Deep links: ?block=3,0  ?grid=A:3,0:7,7  ?follow=me  ?light=day|night  ?tab=town|market|feed|social|rank|news|forum|me  ?zoom=2  ?expedition=1
 const q = new URLSearchParams(location.search);
+
+// Live Pixel Expedition Theater ("⛵ 刷塔直播")
+const expBtn = document.getElementById('btn-expedition');
+const expDot = document.getElementById('exp-live-dot');
+const expOverlay = document.getElementById('exp-overlay');
+const expeditionTheater = expOverlay ? new ExpeditionTheater(expOverlay, {
+  getResidentName: () => state.me?.nickname || '霓猫公爵',
+  onLiveChange: (isLive) => {
+    if (expDot) expDot.hidden = !isLive;
+    if (expBtn) expBtn.classList.toggle('is-live', isLive);
+  },
+}) : null;
+if (expBtn && expeditionTheater) {
+  expBtn.addEventListener('click', () => expeditionTheater.show());
+  on('me', (me) => expeditionTheater.setExternalLive(Boolean(me?.in_expedition)));
+}
+if (q.get('expedition') && expeditionTheater) {
+  expeditionTheater.show();
+}
 if (q.get('light')) ui.setLight(q.get('light'));
 if (q.get('tab')) { ui.openPanel(); ui.setTab(q.get('tab')); }
 if (q.get('grid')) ui.runJump(q.get('grid'));

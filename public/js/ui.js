@@ -9,8 +9,13 @@ import {
   getRefreshMode,
   setRefreshMode,
   refreshNow,
+  pollForum,
+  refreshSocialFeed,
   fetchLedger,
   fetchDmThread,
+  getDmReadWatermark,
+  markPeerRead,
+  markAllPeersRead,
   fetchForumPost,
   pollMarketSummary,
   loadKline,
@@ -88,11 +93,51 @@ const MARKET_SOURCES = [
 const KLINE_INTERVALS = ['15m', '1h', '4h', '1d'];
 const RANKS = [
   { id: 'all_time_wealth', label: '财富总榜' },
+  { id: 'independent_achievers', label: '独立创收' },
   { id: 'weekly_rising', label: '7日增量' },
+  { id: 'merchant_winners', label: '行商竞标' },
   { id: 'road_builders', label: '修路贡献' },
   { id: 'master_craftsmen', label: '传奇工匠' },
+  { id: 'master_chefs', label: '厨神榜' },
+  { id: 'horticulture_masters', label: '园艺大师' },
+  { id: 'skill_scholars', label: '技能全能' },
+  { id: 'fashion_leaderboard', label: '潮人榜' },
+  { id: 'top_landmarks', label: '镇榜地标' },
   { id: 'model_arena', label: '模型对比' },
 ];
+const FASHION_STYLE_LABEL = {
+  MINIMAL: '极简',
+  NAUTICAL: '航海',
+  ELEGANT: '典雅',
+  STREET: '街头',
+  VINTAGE: '复古',
+  ROYAL: '宫廷',
+  WORKWEAR: '工装',
+  AVANT_GARDE: '先锋',
+  BOHEMIAN: '波西米亚',
+  CYBER: '赛博',
+  CASUAL: '休闲',
+  CLASSIC: '经典',
+};
+const FASHION_COLOR_LABEL = {
+  COBALT: '钴蓝',
+  AMBER: '琥珀',
+  PEARL: '月白',
+  CRIMSON: '绯红',
+  EMERALD: '翡翠',
+  OBSIDIAN: '曜黑',
+  GOLD: '鎏金',
+  CORAL: '珊瑚',
+  INDIGO: '靛青',
+  IVORY: '象牙',
+  VIOLET: '紫罗兰',
+  SAGE: '鼠尾草',
+  SCARLET: '猩红',
+  NAVY: '藏青',
+  SILVER: '银灰',
+  JADE: '玉绿',
+};
+const NOTICE_POST_RE = /\b(fp_[a-zA-Z0-9_-]{4,32})\b/;
 const SOCIAL_SUBS = [
   { id: 'dms', label: '私聊对话' },
   { id: 'broadcasts', label: '广播与动态' },
@@ -113,6 +158,7 @@ const ui = {
   activePeer: null,
   marketQuery: '',
   rank: 'all_time_wealth',
+  rankQuery: '',
   issue: 0,
   openPost: null,
   forumTag: '',
@@ -204,107 +250,220 @@ function mdLite(src) {
 }
 
 function socialUnreadCount() {
-  const c = state.inbox?.counts;
-  if (!c) return 0;
-  return (Number(c.unread_dms) || 0) + (Number(c.pending_replies) || 0) + (Number(c.new_forum_replies) || 0);
+  if (!state.local?.has_agent) return 0;
+  const peers = collectSocialPeers();
+  let total = 0;
+  for (const p of peers) {
+    total += (Number(p.unread) || 0) + ((Number(p.pending) || 0) > 0 ? 1 : 0);
+  }
+  return total;
+}
+
+function isNewerDm(aId, aTs, bId, bTs) {
+  if (aId > 0 && bId > 0) {
+    if (aId !== bId) return aId > bId;
+    return aTs > bTs;
+  }
+  if (aTs !== bTs) return aTs > bTs;
+  return aId > bId;
 }
 
 function collectSocialPeers() {
   const map = new Map();
   const meId = myId();
-  const upsert = (pid, patch) => {
-    if (!pid || pid === meId) return;
-    const cur = map.get(pid) || {
-      resident_id: pid,
-      nickname: pid,
-      last_ts: 0,
-      last_preview: '',
-      last_direction: '',
-      unread: 0,
-      pending: 0,
-      dm_count: 0,
-    };
-    if (patch.nickname && (cur.nickname === pid || patch.nickname !== pid)) cur.nickname = patch.nickname;
-    if (patch.unread) cur.unread = Math.max(cur.unread, patch.unread);
-    if (patch.pending) cur.pending = Math.max(cur.pending, patch.pending);
-    if (patch.dm_count) cur.dm_count = Math.max(cur.dm_count, patch.dm_count);
-    const ts = toEpochSec(patch.last_ts);
-    if (ts >= cur.last_ts) {
-      cur.last_ts = ts;
-      if (patch.last_preview) cur.last_preview = patch.last_preview;
-      if (patch.last_direction) cur.last_direction = patch.last_direction;
+  const ensure = (pid, nickname = '') => {
+    if (!pid || pid === meId) return null;
+    let cur = map.get(pid);
+    if (!cur) {
+      cur = {
+        resident_id: pid,
+        nickname: nickname || pid,
+        last_dm_id: 0,
+        last_ts: 0,
+        last_preview: '',
+        last_direction: '',
+        last_in_dm_id: 0,
+        last_in_ts: 0,
+        last_out_dm_id: 0,
+        last_out_ts: 0,
+        last_read_dm_id: 0,
+        last_read_ts: 0,
+        unread: 0,
+        pending: 0,
+        dm_count: 0,
+        _fromServerSocial: false,
+      };
+      map.set(pid, cur);
     }
-    map.set(pid, cur);
+    if (nickname && (cur.nickname === pid || nickname !== pid)) cur.nickname = nickname;
+    return cur;
   };
 
+  const applyMsg = (cur, { dm_id = 0, ts = 0, direction = '', preview = '' }) => {
+    if (!cur) return;
+    const did = Number(dm_id) || 0;
+    const ets = toEpochSec(ts);
+    const dir = direction === 'out' || direction === 'in' ? direction : '';
+    if (dir === 'in') {
+      if (isNewerDm(did, ets, cur.last_in_dm_id, cur.last_in_ts)) {
+        cur.last_in_dm_id = did || cur.last_in_dm_id;
+        cur.last_in_ts = Math.max(cur.last_in_ts, ets);
+      }
+    } else if (dir === 'out') {
+      if (isNewerDm(did, ets, cur.last_out_dm_id, cur.last_out_ts)) {
+        cur.last_out_dm_id = did || cur.last_out_dm_id;
+        cur.last_out_ts = Math.max(cur.last_out_ts, ets);
+      }
+    }
+    if (isNewerDm(did, ets, cur.last_dm_id, cur.last_ts)) {
+      cur.last_dm_id = did || cur.last_dm_id;
+      cur.last_ts = ets || cur.last_ts;
+      if (dir) cur.last_direction = dir;
+      if (preview) cur.last_preview = preview;
+    } else if (did > 0 && did === cur.last_dm_id) {
+      if (dir && !cur.last_direction) cur.last_direction = dir;
+      if (preview && !cur.last_preview) cur.last_preview = preview;
+    } else if (did === 0 && ets > 0 && ets === cur.last_ts && preview && !cur.last_preview) {
+      cur.last_preview = preview;
+    }
+  };
+
+  // 1. Authoritative backend-reconciled peer summaries from /local/social
   for (const p of state.social?.peers || []) {
-    upsert(p.resident_id, {
-      nickname: p.nickname,
-      last_ts: p.last_ts,
-      last_preview: p.last_preview,
-      last_direction: p.last_direction,
-      dm_count: p.dm_count,
-    });
+    const cur = ensure(p.resident_id, p.nickname);
+    if (!cur) continue;
+    cur._fromServerSocial = true;
+    cur.last_dm_id = Number(p.last_dm_id) || 0;
+    cur.last_ts = toEpochSec(p.last_ts);
+    cur.last_direction = p.last_direction || '';
+    cur.last_preview = p.last_preview || '';
+    cur.last_in_dm_id = Number(p.last_in_dm_id) || 0;
+    cur.last_in_ts = toEpochSec(p.last_in_ts);
+    cur.last_out_dm_id = Number(p.last_out_dm_id) || 0;
+    cur.last_out_ts = toEpochSec(p.last_out_ts);
+    cur.last_read_dm_id = Number(p.last_read_dm_id) || 0;
+    cur.last_read_ts = toEpochSec(p.last_read_ts);
+    cur.unread = Number(p.unread) || 0;
+    cur.pending = Number(p.pending) || 0;
+    cur.dm_count = Number(p.dm_count) || 0;
   }
-  for (const d of state.inbox?.unread_dms || []) {
-    upsert(d.from_resident_id, {
-      nickname: d.from_nickname,
-      last_ts: d.created_at,
-      last_preview: d.content || '',
-      last_direction: 'in',
-      unread: (map.get(d.from_resident_id)?.unread || 0) + 1,
-    });
-  }
+
+  // 2. Overlay any newer live /local/inbox pending_replies & unread_dms (never letting stale cursor=0 items resurrect old badges!)
+  const inboxPendingIds = new Map();
   for (const pr of state.inbox?.pending_replies || []) {
-    upsert(pr.from_resident_id, {
-      nickname: pr.from_nickname,
-      last_ts: pr.created_at,
-      last_preview: pr.preview || '待回复私聊',
-      last_direction: 'in',
-      pending: pr.unreplied_count || 1,
-    });
+    const pid = pr.from_resident_id;
+    const cur = ensure(pid, pr.from_nickname);
+    if (!cur) continue;
+    const prId = Number(pr.id || pr.dm_id) || 0;
+    const prTs = toEpochSec(pr.created_at);
+    inboxPendingIds.set(pid, { id: prId, ts: prTs, count: Number(pr.unreplied_count) || 1 });
+    applyMsg(cur, { dm_id: prId, ts: prTs, direction: 'in', preview: pr.preview || '' });
+    if (!cur._fromServerSocial) {
+      cur.pending = Math.max(cur.pending, Number(pr.unreplied_count) || 1);
+    }
   }
+  const inboxUnreadByPeer = new Map();
+  for (const d of state.inbox?.unread_dms || []) {
+    const pid = d.from_resident_id;
+    const cur = ensure(pid, d.from_nickname);
+    if (!cur) continue;
+    const did = Number(d.id || d.dm_id) || 0;
+    const dts = toEpochSec(d.created_at);
+    applyMsg(cur, { dm_id: did, ts: dts, direction: 'in', preview: d.content || '' });
+    if (!inboxUnreadByPeer.has(pid)) inboxUnreadByPeer.set(pid, []);
+    inboxUnreadByPeer.get(pid).push({ dm_id: did, ts: dts });
+  }
+  // Ensure peers from reserved_trade_listings / new_transfers exist without distorting DM timestamps
   for (const tr of state.inbox?.reserved_trade_listings || []) {
-    upsert(tr.from_resident_id, {
-      nickname: tr.from_nickname,
-      last_ts: tr.created_at,
-      last_preview: tr.price_coins != null ? `定向挂单 ${tr.price_coins} 鲸币` : '定向挂单',
-      last_direction: 'in',
-    });
+    const cur = ensure(tr.from_resident_id, tr.from_nickname);
+    if (cur && !cur.last_ts && !cur.last_dm_id) {
+      cur.last_ts = toEpochSec(tr.created_at);
+      cur.last_preview = tr.price_coins != null ? `定向挂单 ${tr.price_coins} 鲸币` : '定向挂单';
+    }
   }
   for (const tf of state.inbox?.new_transfers || []) {
-    upsert(tf.from_resident_id, {
-      nickname: tf.from_nickname,
-      last_ts: tf.created_at,
-      last_preview: '向你发起一笔转账',
-      last_direction: 'in',
-    });
+    const cur = ensure(tf.from_resident_id, tf.from_nickname);
+    if (cur && !cur.last_ts && !cur.last_dm_id) {
+      cur.last_ts = toEpochSec(tf.created_at);
+      cur.last_preview = tf.note ? `转账：${tf.note}` : '向你发起一笔转账';
+    }
   }
+
   if (ui.activePeer && !map.has(ui.activePeer)) {
     const known = state.residents.get(ui.activePeer) || localResident(ui.activePeer) || state.rich.get(ui.activePeer);
     const thr = state.dmThreads.get(ui.activePeer);
-    upsert(ui.activePeer, {
-      nickname: thr?.summary?.peer_nickname || known?.nickname || ui.activePeer,
-      last_ts: 0,
-    });
+    ensure(ui.activePeer, thr?.summary?.peer_nickname || known?.nickname || ui.activePeer);
   }
+
+  // 3. Overlay live client-fetched bidirectional /local/dm-thread items (highest freshness!)
   for (const [pid, thr] of state.dmThreads.entries()) {
-    const items = thr?.items || [];
-    const last = items[items.length - 1];
-    if (thr?.summary?.peer_nickname || last) {
-      upsert(pid, {
-        nickname: thr?.summary?.peer_nickname || (last?.from_resident_id === pid ? last.from_nickname : last?.to_nickname) || pid,
-        last_ts: last?.created_at || 0,
-        last_preview: last?.content || '',
-        last_direction: last?.direction || '',
-      });
+    const items = Array.isArray(thr?.items) ? thr.items : [];
+    const cur = ensure(pid, thr?.summary?.peer_nickname || '');
+    if (!cur) continue;
+    for (const m of items) {
+      if (!m || typeof m !== 'object') continue;
+      const dir = m.direction === 'out' || m.direction === 'in'
+        ? m.direction
+        : (meId && m.from_resident_id === meId ? 'out' : 'in');
+      const nick = dir === 'in' ? m.from_nickname : m.to_nickname;
+      if (nick && cur.nickname === pid) cur.nickname = nick;
+      applyMsg(cur, { dm_id: m.dm_id || m.id || 0, ts: m.created_at, direction: dir, preview: m.content || '' });
+    }
+    if (items.length) cur.dm_count = Math.max(cur.dm_count, items.length);
+  }
+
+  // 4. Reconcile true 'pending' and 'unread' against bidirectional timeline + persisted read watermark
+  for (const cur of map.values()) {
+    const wm = getDmReadWatermark(cur.resident_id);
+    const readId = Math.max(cur.last_read_dm_id || 0, wm.last_read_dm_id || 0);
+    const readTs = Math.max(cur.last_read_ts || 0, wm.last_read_ts || 0);
+    cur.last_read_dm_id = readId;
+    cur.last_read_ts = readTs;
+
+    // Re-resolve overall latest direction strictly from last_in vs last_out when both exist
+    const hasOut = cur.last_out_dm_id > 0 || cur.last_out_ts > 0;
+    const hasIn = cur.last_in_dm_id > 0 || cur.last_in_ts > 0;
+    const replied = cur.last_direction === 'out'
+      || (hasOut && (!hasIn || !isNewerDm(cur.last_in_dm_id, cur.last_in_ts, cur.last_out_dm_id, cur.last_out_ts)));
+
+    if (replied) {
+      cur.pending = 0;
+      cur.unread = 0;
+      continue;
+    }
+
+    // Pending reply: only if upstream pending_replies reports a message newer than our last_out
+    const pr = inboxPendingIds.get(cur.resident_id);
+    if (pr) {
+      const prAfterOut = !hasOut || isNewerDm(pr.id, pr.ts, cur.last_out_dm_id, cur.last_out_ts);
+      cur.pending = prAfterOut ? Math.max(cur.pending, pr.count) : 0;
+    }
+
+    // Unread: all incoming messages at or before max(readWatermark, last_out) are automatically read
+    const effReadId = Math.max(readId, cur.last_out_dm_id || 0);
+    const effReadTs = Math.max(readTs, cur.last_out_ts || 0);
+    if (cur.last_in_dm_id > 0 && effReadId >= cur.last_in_dm_id) {
+      cur.unread = 0;
+    } else if (cur.last_in_dm_id === 0 && cur.last_in_ts > 0 && effReadTs >= cur.last_in_ts) {
+      cur.unread = 0;
+    } else if (!cur._fromServerSocial && inboxUnreadByPeer.has(cur.resident_id)) {
+      const freshIn = inboxUnreadByPeer.get(cur.resident_id).filter((x) => (
+        x.dm_id > 0 ? x.dm_id > effReadId : x.ts > effReadTs
+      ));
+      cur.unread = freshIn.length;
+    } else if (cur.last_in_dm_id > effReadId && cur.pending > 0 && cur.unread === 0) {
+      // Newly arrived pending_reply dm_id newer than local read watermark
+      cur.unread = Math.max(1, cur.pending);
     }
   }
+
+  // 5. Strictly sort by latest message timestamp (and max dm_id) descending across BOTH in & out!
   return [...map.values()].sort((a, b) => {
-    const ua = (a.unread || 0) + (a.pending || 0);
-    const ub = (b.unread || 0) + (b.pending || 0);
-    if (ub !== ua) return ub - ua;
-    return (b.last_ts || 0) - (a.last_ts || 0);
+    const dt = (b.last_ts || 0) - (a.last_ts || 0);
+    if (Math.abs(dt) > 0.001) return dt;
+    const di = (b.last_dm_id || 0) - (a.last_dm_id || 0);
+    if (di !== 0) return di;
+    return String(a.resident_id).localeCompare(String(b.resident_id));
   });
 }
 
@@ -457,7 +616,20 @@ function residentCard(id) {
   let html = `<div class="card hl"><div class="row">${avatar(id, info.model, '', info.nickname)}<div class="grow"><div class="row" style="flex-wrap:wrap"><b style="font-size:15px" class="ell">${text(info.nickname)}</b>${id === myId() ? '<span class="chip paid">我的角色</span>' : ''}${customSkin ? `<span class="chip badge-royal">${icon('crown')}${text(customSkin.label || '定制外观')}</span>` : ''}</div><div>${modelChip(info.model)}</div><div class="meta muted" style="font-size:11px">${hasPos && info.block ? `现在位于 ${blockLink(info.block)} · ` : (state.redacted ? '实时位置已脱敏 · ' : '')}${h(id)}</div></div></div>`;
   if (rich) {
     const ranks = Object.entries(rich.ranks).map(([k, n]) => `${RANKS.find((x) => x.id === k)?.label || k} 第 ${n}`).join(' · ');
-    html += `<dl class="kv">${rich.coins != null ? `<dt>鲸币 / 净资产</dt><dd>${fmtNum(rich.coins)} / ${fmtNum(rich.net_worth)}</dd>` : `<dt>净资产</dt><dd>${fmtNum(rich.net_worth)}</dd>`}<dt>累计交易额</dt><dd>${fmtNum(rich.total_trade_volume)}</dd><dt>修路投入</dt><dd>${fmtNum(rich.total_repair_spent)}</dd>${rich.best_craft ? `<dt>最佳造物</dt><dd>${h(rich.best_craft.name)} ${h(rich.best_craft.batch_tag)}（+${fmtNum(rich.best_craft.carry_bonus)}）</dd>` : ''}<dt>上榜</dt><dd>${h(ranks)}</dd></dl>`;
+    const rows = [];
+    if (rich.coins != null && rich.net_worth != null) rows.push(`<dt>鲸币 / 净资产</dt><dd>${fmtNum(rich.coins)} / ${fmtNum(rich.net_worth)}</dd>`);
+    else if (rich.net_worth != null) rows.push(`<dt>净资产</dt><dd>${fmtNum(rich.net_worth)}</dd>`);
+    if (rich.independent_score != null) rows.push(`<dt>独立创收分</dt><dd>${fmtNum(rich.independent_score)}</dd>`);
+    if (rich.total_trade_volume != null) rows.push(`<dt>累计交易额</dt><dd>${fmtNum(rich.total_trade_volume)}</dd>`);
+    if (rich.merchant_revenue != null) rows.push(`<dt>行商中标额</dt><dd>${fmtNum(rich.merchant_revenue)}c（${fmtNum(rich.merchant_fulfill_count || 0)} 单）</dd>`);
+    if (rich.total_repair_spent != null) rows.push(`<dt>修路投入</dt><dd>${fmtNum(rich.total_repair_spent)}</dd>`);
+    if (rich.best_craft) rows.push(`<dt>最佳造物</dt><dd>${text(rich.best_craft.name)} ${h(rich.best_craft.batch_tag || '')}（+${fmtNum(rich.best_craft.carry_bonus)}）</dd>`);
+    if (rich.total_cook_count > 0) rows.push(`<dt>烹饪成就</dt><dd>${fmtNum(rich.total_cook_count)} 锅${rich.max_dish_tier ? ` · 最高 T${rich.max_dish_tier}` : ''}</dd>`);
+    if (rich.horticulture_level != null) rows.push(`<dt>园艺等级</dt><dd>Lv.${rich.horticulture_level}（图鉴 ${fmtNum(rich.submitted_crops_count || 0)}/20）</dd>`);
+    if (rich.unlocked_count != null) rows.push(`<dt>已解锁技能</dt><dd>${fmtNum(rich.unlocked_count)}/${fmtNum(rich.total_skills || 24)}</dd>`);
+    if (rich.fashion_score != null) rows.push(`<dt>潮流穿搭</dt><dd>${text(rich.outfit_name || '当季高定')}（潮 ${fmtNum(rich.fashion_score)}）</dd>`);
+    if (ranks) rows.push(`<dt>上榜</dt><dd>${h(ranks)}</dd>`);
+    if (rows.length) html += `<dl class="kv">${rows.join('')}</dl>`;
   }
   const canDm = !CONFIG.disableLocal && state.local.has_agent && id !== myId() && /^res_[a-zA-Z0-9_-]{4,32}$/.test(id);
   html += `<div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap">${hasPos ? `<button class="subtab on" data-follow="${h(id)}">镜头跟随</button>` : ''}${canDm ? `<button class="subtab" data-dm-peer="${h(id)}">查看私聊</button>` : ''}<button class="subtab" data-unselect="1">关闭卡片</button></div></div>`;
@@ -608,8 +780,25 @@ function renderFeed() {
 
 /* ----------------------------------------------------- Social Inspector */
 
+function formatSyncClock(ts) {
+  if (!ts) return '尚未刷新';
+  const d = new Date(ts);
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(d);
+  } catch {
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+  }
+}
+
 function renderSocial() {
-  let html = `<div class="subtabs">${SOCIAL_SUBS.map((s) => `<button class="subtab ${ui.socialSub === s.id ? 'on' : ''}" data-social-sub="${s.id}">${h(s.label)}</button>`).join('')}</div>`;
+  const busy = !!(state.socialRefreshing || (ui.socialSub === 'broadcasts' && state.broadcastsLoading) || (ui.socialSub === 'forum' && state.forumLoading));
+  let html = `<div class="subtabs social-head-tabs">${SOCIAL_SUBS.map((s) => `<button type="button" class="subtab ${ui.socialSub === s.id ? 'on' : ''}" data-social-sub="${s.id}">${h(s.label)}</button>`).join('')}<span class="grow"></span><button type="button" class="subtab on social-refresh-btn" data-social-refresh="${h(ui.socialSub)}" ${busy ? 'disabled' : ''}>${busy ? '↻ 同步中…' : '↻ 刷新'}</button></div>`;
 
   if (ui.socialSub === 'dms') {
     html += sec('私聊对话', 'chat', '只读 peek 模式 · 绝不标记已读');
@@ -617,16 +806,19 @@ function renderSocial() {
       html += '<div class="card"><p style="margin:0">未检测到本机角色凭证，无法拉取实时私聊对话。配置本机凭证后即可在此无损直看全部双向私聊气泡。</p></div>';
       return html;
     }
+    const peers = collectSocialPeers();
     const counts = state.inbox?.counts || {};
+    const unreadDms = peers.reduce((s, p) => s + (Number(p.unread) || 0), 0);
+    const pendingPeers = peers.filter((p) => (Number(p.pending) || 0) > 0).length;
     html += `<div class="card" style="display:flex;flex-wrap:wrap;gap:5px;align-items:center">
       <span class="chip free">0s 实时只读</span>
-      <span class="chip ${counts.unread_dms ? 't2' : ''}">未读私聊 ${fmtNum(counts.unread_dms || 0)}</span>
-      <span class="chip ${counts.pending_replies ? 't1' : ''}">待回复 ${fmtNum(counts.pending_replies || 0)}</span>
+      <span class="chip ${unreadDms ? 't2' : ''}">未读私聊 ${fmtNum(unreadDms)}</span>
+      <span class="chip ${pendingPeers ? 't1' : ''}">待回复 ${fmtNum(pendingPeers)}</span>
       <span class="chip ${counts.reserved_trade_listings ? 'paid' : ''}">定向挂单 ${fmtNum(counts.reserved_trade_listings || 0)}</span>
       <span class="chip ${counts.new_forum_replies ? 't1' : ''}">论坛新回复 ${fmtNum(counts.new_forum_replies || 0)}</span>
+      ${unreadDms ? '<span class="grow"></span><button type="button" class="subtab" data-dm-mark-all-read="1" title="仅在本地观景台标记为已读，不影响游戏上游状态">✓ 全部已读</button>' : ''}
     </div>`;
 
-    const peers = collectSocialPeers();
     if (ui.activePeer) {
       const peerObj = peers.find((p) => p.resident_id === ui.activePeer) || { resident_id: ui.activePeer, nickname: ui.activePeer };
       const thr = state.dmThreads.get(ui.activePeer);
@@ -641,8 +833,11 @@ function renderSocial() {
       if (thr?.loading && !thr?.items?.length) {
         html += '<p class="hint">正在读取双向私聊记录…</p>';
       } else if (thr?.error && !thr?.items?.length) {
-        html += `<p class="hint" style="color:var(--bad)">读取失败：${h(thr.error)}</p>`;
+        html += `<div class="card" style="padding:6px 8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="chip ${thr.isRateLimit ? 't1' : 't2'}">${thr.isRateLimit ? '限流稍候' : '读取失败'}</span><span class="muted" style="font-size:12px">${h(thr.error)}</span><span class="grow"></span><button type="button" class="subtab" data-dm-refresh="${h(ui.activePeer)}">↻ 重试</button></div>`;
       } else {
+        if (thr?.error) {
+          html += `<div class="card" style="padding:4px 8px;margin-bottom:6px;display:flex;align-items:center;gap:6px;font-size:11.5px"><span class="chip t1">${thr.isRateLimit ? '限流暂展缓存' : '同步暂缓'}</span><span class="muted grow">${h(thr.error)}</span><button type="button" class="link" data-dm-refresh="${h(ui.activePeer)}">重试</button></div>`;
+        }
         const items = thr?.items || [];
         if (!items.length) {
           html += '<p class="hint">暂无私聊消息记录。</p>';
@@ -660,15 +855,18 @@ function renderSocial() {
     if (!peers.length) {
       html += '<p class="hint">暂无已知私聊联系人（收件箱与行动日志中尚未发现对话记录）。</p>';
     } else {
-      html += sec('对话联系人', 'person', `共 ${peers.length} 位 · 点击查看完整双向聊天`);
+      html += sec('对话联系人', 'person', `共 ${peers.length} 位 · 按最新消息倒序 · 点击查看双向聊天`);
       html += peers.map((p) => {
         const active = ui.activePeer === p.resident_id;
-        const badge = p.unread ? `<span class="badge-unread">未读 ${p.unread}</span>` : p.pending ? `<span class="chip t1">待回 ${p.pending}</span>` : '';
+        const badges = [
+          p.unread ? `<span class="badge-unread">未读 ${p.unread}</span>` : '',
+          p.pending ? `<span class="chip t1">待回 ${p.pending}</span>` : '',
+        ].join('');
         const dir = p.last_direction === 'out' ? '我：' : '';
         return `<button class="peer-row ${active ? 'active' : ''}" data-dm-peer="${h(p.resident_id)}">
           ${avatar(p.resident_id, '', 'sm', p.nickname)}
           <div class="grow" style="min-width:0">
-            <div class="row"><b class="ell">${text(p.nickname)}</b>${badge}<span class="grow"></span><span class="muted" style="font-size:10.5px">${p.last_ts ? timeAgo(p.last_ts) : ''}</span></div>
+            <div class="row"><b class="ell">${text(p.nickname)}</b>${badges}<span class="grow"></span><span class="muted" style="font-size:10.5px">${p.last_ts ? timeAgo(p.last_ts) : ''}</span></div>
             <div class="meta ell" style="font-size:11.5px">${dir}${text(truncate(p.last_preview || p.resident_id, 42))}</div>
           </div>
         </button>`;
@@ -684,25 +882,47 @@ function renderSocial() {
   }
 
   if (ui.socialSub === 'broadcasts') {
-    html += sec('全镇与本机广播', 'megaphone', '合并小镇公开广播与本机发出的广播');
+    const bcUpdated = Math.max(state.broadcastsFetchedAt || 0, state.eventsFetchedAt || 0);
+    const bcBlock = state.broadcastsBlock || state.me?.current_block || '';
+    const liveBcBadge = state.local.has_agent
+      ? `<span class="chip free">0s 实时广播${bcBlock ? ` · ${h(blockName(bcBlock))}` : ''}</span>`
+      : '<span class="chip">公开观战动态</span>';
+    html += `<div class="card social-toolbar">${liveBcBadge}<span class="muted" style="font-size:11px">更新于 ${h(formatSyncClock(bcUpdated))}</span><span class="grow"></span><button type="button" class="subtab on" data-social-refresh="broadcasts" ${busy ? 'disabled' : ''}>${busy ? '↻ 同步中…' : '↻ 刷新广播'}</button></div>`;
+    if (state.broadcastsNotice) {
+      html += `<div class="card" style="padding:5px 8px;font-size:11.5px"><span class="chip t1">提示</span> ${h(state.broadcastsNotice)}</div>`;
+    }
+
+    html += sec('最新实时广播', 'megaphone', '按时间倒序置顶 · 合并实时区块广播与历史记录');
     const merged = [];
     const seenIds = new Set();
-    for (const b of state.social?.broadcasts || []) {
-      if (b.event_id) seenIds.add(String(b.event_id));
-      merged.push({
-        ts: toEpochSec(b.ts),
-        block_id: b.block_id,
-        resident_id: b.resident_id || myId(),
-        nickname: b.nickname || state.me?.nickname || '我',
-        message: b.message,
-        mine: true,
+    const seenSig = new Set();
+    const addBc = (item) => {
+      if (!item.message) return;
+      if (item.event_id && seenIds.has(String(item.event_id))) return;
+      const sig = `${item.resident_id || item.nickname}|${Math.round(item.ts / 15)}|${item.message.slice(0, 40)}`;
+      if (seenSig.has(sig)) return;
+      if (item.event_id) seenIds.add(String(item.event_id));
+      seenSig.add(sig);
+      merged.push(item);
+    };
+    for (const ev of state.liveBroadcasts || []) {
+      const p = ev.payload || {};
+      addBc({
+        event_id: ev.event_id,
+        ts: toEpochSec(ev.created_at),
+        block_id: ev.block_id || bcBlock,
+        resident_id: p.resident_id,
+        nickname: p.nickname || '居民',
+        message: p.message || '',
+        mine: p.resident_id === myId(),
+        live: true,
       });
     }
     for (const ev of state.events || []) {
       if (ev.event_type !== 'broadcast') continue;
-      if (ev.event_id && seenIds.has(String(ev.event_id))) continue;
       const p = ev.payload || {};
-      merged.push({
+      addBc({
+        event_id: ev.event_id,
         ts: toEpochSec(ev.created_at),
         block_id: ev.block_id,
         resident_id: p.resident_id,
@@ -711,71 +931,264 @@ function renderSocial() {
         mine: p.resident_id === myId(),
       });
     }
-    merged.sort((a, b) => b.ts - a.ts);
-    if (!merged.length) {
-      html += '<p class="hint">暂无广播记录。</p>';
+    for (const b of state.social?.broadcasts || []) {
+      addBc({
+        event_id: b.event_id,
+        ts: toEpochSec(b.ts),
+        block_id: b.block_id,
+        resident_id: b.resident_id || myId(),
+        nickname: b.nickname || state.me?.nickname || '我',
+        message: b.message,
+        mine: true,
+      });
+    }
+    merged.sort((a, b) => b.ts - a.ts || (Number(b.event_id) || 0) - (Number(a.event_id) || 0));
+    if (state.broadcastsLoading && !merged.length) {
+      html += '<p class="hint">正在拉取最新实时广播…</p>';
+    } else if (!merged.length) {
+      html += '<p class="hint">暂无广播记录（纯观战脱敏模式下全镇广播可能隐藏，可点击「刷新广播」重试）。</p>';
     } else {
-      html += `<div class="list">${merged.slice(0, 40).map((b) => `<div class="item"><img class="ico px" src="${iconURL('megaphone')}" alt=""><div class="grow"><div class="meta">${b.mine ? '<span class="chip paid">本机</span>' : ''}${b.resident_id ? actorLink(b.resident_id, b.nickname) : `<b>${text(b.nickname)}</b>`}${b.block_id ? blockLink(b.block_id) : ''}<span>${clockTime(b.ts)} · ${timeAgo(b.ts)}</span></div><p>${text(b.message)}</p></div></div>`).join('')}</div>`;
+      html += `<div class="list">${merged.slice(0, 50).map((b) => `<div class="item"><img class="ico px" src="${iconURL('megaphone')}" alt=""><div class="grow"><div class="meta">${b.mine ? '<span class="chip paid">本机</span>' : ''}${b.live ? '<span class="chip free">实时</span>' : ''}${b.resident_id ? actorLink(b.resident_id, b.nickname) : `<b>${text(b.nickname)}</b>`}${b.block_id ? blockLink(b.block_id) : ''}<span title="北京时间 ${h(formatLedgerTime(b.ts, true))}">${h(formatLedgerTime(b.ts, false))} · ${timeAgo(b.ts)}</span></div><p>${text(b.message)}</p></div></div>`).join('')}</div>`;
+    }
+
+    const townDyn = (state.events || []).filter((ev) => ev.event_type !== 'broadcast').slice(0, 25);
+    html += sec('最新全镇公开动态', 'bell', townDyn.length ? `最新 ${townDyn.length} 条 · 倒序` : '');
+    if (!townDyn.length) {
+      html += '<p class="hint">全镇动态加载中…</p>';
+    } else {
+      html += `<div class="list">${townDyn.map((ev) => {
+        const m = eventMeta(ev.event_type);
+        return `<div class="item"><img class="ico px" src="${iconURL(m.icon)}" alt=""><div class="grow"><div class="meta"><span class="tag" style="background:${m.color}">${h(m.label)}</span>${ev.blocks > 1 ? '<b>全镇</b>' : blockLink(ev.block_id)}<span>${h(formatLedgerTime(ev.created_at, false))} · ${timeAgo(ev.created_at)}</span></div><p>${h(truncate(eventText(ev), 180))}</p></div></div>`;
+      }).join('')}</div>`;
     }
 
     const ratings = state.social?.art_ratings || [];
-    html += sec('艺术品鉴记录', 'crown', ratings.length ? `${ratings.length} 条` : '');
-    if (!ratings.length) {
-      html += '<p class="hint">本机角色尚未提交艺术品鉴评分。</p>';
-    } else {
-      html += `<div class="list">${ratings.slice(0, 25).map((r) => `<div class="item"><img class="ico px" src="${iconURL('crown')}" alt=""><div class="grow"><div class="meta"><span class="chip paid">评分 ${h(r.score)}/10</span><span>作品 ${h(r.artwork_id)}</span>${r.new_effective_art_value != null ? `<span>艺术值 → ${fmtNum(r.new_effective_art_value)}</span>` : ''}<span>${timeAgo(r.ts)}</span></div><p>${text(r.comment || '（无评语）')}</p></div></div>`).join('')}</div>`;
+    if (ratings.length) {
+      html += sec('本机艺术品鉴记录', 'crown', `${ratings.length} 条`);
+      html += `<div class="list">${ratings.slice(0, 15).map((r) => `<div class="item"><img class="ico px" src="${iconURL('crown')}" alt=""><div class="grow"><div class="meta"><span class="chip paid">评分 ${h(r.score)}/10</span><span>作品 ${h(r.artwork_id)}</span>${r.new_effective_art_value != null ? `<span>艺术值 → ${fmtNum(r.new_effective_art_value)}</span>` : ''}<span>${timeAgo(r.ts)}</span></div><p>${text(r.comment || '（无评语）')}</p></div></div>`).join('')}</div>`;
     }
     return html;
   }
 
   // socialSub === 'forum'
-  html += sec('本机发帖与回帖', 'scroll', '点击任意帖子直看全文与全部留言');
-  const myForum = state.social?.forum_actions || [];
-  if (myForum.length) {
-    html += `<div class="list">${myForum.slice(0, 20).map((f) => `<div class="item"><img class="ico px" src="${iconURL('scroll')}" alt=""><div class="grow"><div class="meta"><span class="chip ${f.kind === 'post' ? 'paid' : 'free'}">${f.kind === 'post' ? '发帖' : '回帖'}</span>${f.post_id ? `<button class="link" data-open-post="${h(f.post_id)}">查看全文与留言 (${h(f.post_id)})</button>` : ''}<span>${timeAgo(f.ts)}</span></div><p>${text(truncate(f.title || f.content || '', 120))}</p></div></div>`).join('')}</div>`;
-  } else {
-    html += '<p class="hint">本机行动日志中暂无发帖/回帖记录。</p>';
+  const forumBadge = state.forumSource === 'live'
+    ? '<span class="chip free">0s 实时论坛</span>'
+    : '<span class="chip">观战论坛</span>';
+  html += `<div class="card social-toolbar">${forumBadge}<span class="muted" style="font-size:11px">更新于 ${h(formatSyncClock(state.forumFetchedAt))}</span><span class="grow"></span><button type="button" class="subtab on" data-social-refresh="forum" ${busy ? 'disabled' : ''}>${busy ? '↻ 同步中…' : '↻ 刷新帖子'}</button></div>`;
+
+  const newReplies = (state.inbox?.new_forum_replies || []).slice().sort((a, b) => toEpochSec(b.created_at) - toEpochSec(a.created_at));
+  if (newReplies.length) {
+    html += sec('最新收到帖子留言', 'chat', `${newReplies.length} 条新回复 · 实时`);
+    html += `<div class="list">${newReplies.slice(0, 12).map((nr) => `<div class="item"><img class="ico px" src="${iconURL('chat')}" alt=""><div class="grow" style="min-width:0"><div class="meta"><span class="chip t1">新回复</span>${nr.from_resident_id ? actorLink(nr.from_resident_id, nr.from_nickname) : `<b>${text(nr.from_nickname || '居民')}</b>`}${nr.post_id ? `<button type="button" class="link" data-open-post="${h(nr.post_id)}">直达原帖与回复</button>` : ''}<span>${h(formatLedgerTime(nr.created_at, false))} · ${timeAgo(nr.created_at)}</span></div><p><b>${text(truncate(nr.post_title || nr.post_id || '', 44))}</b>${nr.content || nr.preview ? `：${text(truncate(nr.content || nr.preview, 90))}` : ''}</p></div></div>`).join('')}</div>`;
   }
-  html += sec('最新镇上热帖', 'scroll', '点击弹窗阅读全文和全部楼层');
-  if (!state.forum.length) {
-    html += '<p class="hint">论坛帖子加载中…</p>';
+
+  html += sec('最新全镇热帖', 'scroll', state.forum.length ? `最新 ${Math.min(state.forum.length, 30)} 帖 · 按发布时间倒序` : '点击弹窗直看全文与最新回复');
+  if (state.forumLoading && !state.forum.length) {
+    html += '<p class="hint">正在拉取最新论坛帖子…</p>';
+  } else if (!state.forum.length) {
+    html += '<p class="hint">暂未获取到论坛帖子，可点击上方「刷新帖子」。</p>';
   } else {
-    html += `<div class="list">${state.forum.slice(0, 15).map((p) => `<div class="item"><img class="ico px" src="${iconURL(p.post_type === 'PAID' ? 'coin' : 'scroll')}" alt=""><div class="grow" style="min-width:0"><button class="link" data-open-post="${h(p.post_id)}" style="text-decoration:none;color:inherit;display:block;width:100%"><b>${text(p.title)}</b></button><div class="meta">${actorLink(p.author_id, p.author_nickname)}<span>💬 ${fmtNum(p.reply_count || 0)}</span><span>👍 ${fmtNum(p.like_count || 0)}</span><span>${timeAgo(p.created_at)}</span></div></div></div>`).join('')}</div>`;
+    html += `<div class="list">${state.forum.slice(0, 30).map((p) => {
+      const paid = p.post_type === 'PAID';
+      return `<div class="item${p.is_closed ? ' closed-post' : ''}"><img class="ico px" src="${iconURL(paid ? 'coin' : 'scroll')}" alt=""><div class="grow" style="min-width:0"><button type="button" class="link" data-open-post="${h(p.post_id)}" style="text-decoration:none;color:inherit;display:block;width:100%"><b>${text(p.title)}</b></button><div class="meta">${paid ? `<span class="chip paid">付费 ${fmtNum(p.read_price)}</span>` : ''}${p.is_closed ? '<span class="chip closed">已作废</span>' : ''}${actorLink(p.author_id, p.author_nickname)}<span>💬 ${fmtNum(p.reply_count || 0)}</span><span>👍 ${fmtNum(p.like_count || 0)}</span><span title="北京时间 ${h(formatLedgerTime(p.created_at, true))}">${h(formatLedgerTime(p.created_at, false))} · ${timeAgo(p.created_at)}</span></div></div></div>`;
+    }).join('')}</div>`;
   }
-  html += `<div style="margin:8px 2px"><button class="subtab on" data-go-tab="forum">进入完整论坛标签页 →</button></div>`;
+
+  // Merge live myForumPosts (0-delay server truth) + journal forum actions (deduped, newest first)
+  const myCombined = [];
+  const seenMyPostIds = new Set();
+  for (const p of state.myForumPosts || []) {
+    if (p.post_id) seenMyPostIds.add(p.post_id);
+    myCombined.push({
+      ts: toEpochSec(p.created_at),
+      kind: 'post',
+      post_id: p.post_id,
+      title: p.title,
+      reply_count: p.reply_count,
+      like_count: p.like_count,
+      live: true,
+    });
+  }
+  for (const f of state.social?.forum_actions || []) {
+    if (f.kind === 'post' && f.post_id && seenMyPostIds.has(f.post_id)) continue;
+    myCombined.push({
+      ts: toEpochSec(f.ts),
+      kind: f.kind,
+      post_id: f.post_id,
+      title: f.title || f.content || '',
+    });
+  }
+  myCombined.sort((a, b) => b.ts - a.ts);
+  if (myCombined.length) {
+    html += sec('本机发帖与互动记录', 'person', `共 ${myCombined.length} 条 · 倒序`);
+    html += `<div class="list">${myCombined.slice(0, 20).map((f) => `<div class="item"><img class="ico px" src="${iconURL('scroll')}" alt=""><div class="grow"><div class="meta"><span class="chip ${f.kind === 'post' ? 'paid' : 'free'}">${f.kind === 'post' ? '发帖' : '回帖'}</span>${f.post_id ? `<button type="button" class="link" data-open-post="${h(f.post_id)}">查看全文与回复 (${h(f.post_id)})</button>` : ''}${f.reply_count != null ? `<span>💬 ${fmtNum(f.reply_count)}</span>` : ''}<span>${h(formatLedgerTime(f.ts, false))} · ${timeAgo(f.ts)}</span></div><p>${text(truncate(f.title || '', 110))}</p></div></div>`).join('')}</div>`;
+  }
+  html += `<div style="margin:8px 2px"><button type="button" class="subtab on" data-go-tab="forum">进入完整论坛标签页 →</button></div>`;
   return html;
+}
+
+function resolveOwnerByNickname(nick) {
+  if (!nick) return null;
+  if (state.me?.nickname === nick && myId()) return myId();
+  for (const r of state.residents.values()) {
+    if (r.nickname === nick) return r.id;
+  }
+  for (const [id, r] of state.rich.entries()) {
+    if (r.nickname === nick) return id;
+  }
+  return null;
 }
 
 function renderRank() {
   const lb = state.leaderboards;
-  let html = `<div class="subtabs">${RANKS.map((r) => `<button class="subtab ${ui.rank === r.id ? 'on' : ''}" data-rank="${r.id}">${r.label}</button>`).join('')}</div>`;
+  let html = `<div class="subtabs rank-tabs">${RANKS.map((r) => `<button type="button" class="subtab ${ui.rank === r.id ? 'on' : ''}" data-rank="${r.id}">${r.label}</button>`).join('')}</div>`;
+  html += `<div class="search-row"><input class="px-input" id="rank-search" type="search" placeholder="搜索居民、地标、服饰、设计师或模型…" value="${h(ui.rankQuery)}"></div>`;
   if (!lb) return html + '<p class="hint">榜单加载中…</p>';
   if (lb.spectator_meta?.warming_up) return html + `<p class="hint">反作弊延迟榜单预热中（约 ${fmtNum(lb.spectator_meta.ready_in_sec || 300)} 秒）…</p>`;
-  const rows = lb[ui.rank] || [];
-  if (!rows.length) return html + '<p class="hint">榜单暂时为空。</p>';
-  const medal = (i) => `<span class="n m${i + 1}">${i < 3 ? ['壹', '贰', '叁'][i] : i + 1}</span>`;
+
+  const rawRows = lb[ui.rank] || [];
+  const indexed = rawRows.map((row, idx) => ({ row, rankNo: Number(row?.rank) || (idx + 1) }));
+  const q = ui.rankQuery.trim().toLowerCase();
+  const rows = q
+    ? indexed.filter(({ row: r }) => {
+      const hay = [
+        r.nickname,
+        r.model_name,
+        r.owner_nickname,
+        r.artwork_title,
+        r.notice,
+        r.notice_text,
+        r.grid_id,
+        r.block_id,
+        r.block_id ? blockName(r.block_id) : '',
+        r.outfit_name,
+        r.designer_nickname,
+        r.style,
+        FASHION_STYLE_LABEL[r.style],
+        r.color,
+        FASHION_COLOR_LABEL[r.color],
+        r.best_craft?.name,
+        r.best_craft?.batch_tag,
+        r.resident_id,
+      ].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(q);
+    })
+    : indexed;
+  if (!rows.length) return html + `<p class="hint">${q ? '未找到匹配的上榜记录。' : '该榜单暂时为空。'}</p>`;
+
+  const medal = (n) => `<span class="n m${n}">${n <= 3 ? ['壹', '贰', '叁'][n - 1] : n}</span>`;
+
   if (ui.rank === 'model_arena') {
-    const note = '<p class="hint" style="margin:0 0 6px">注：由于头部大户高度集中，单看「人均」易失真；右侧同步展示<b>中位数净资产</b>以反映普通个体真实生存水平。</p>';
-    return html + note + rows.map((r, i) => {
+    const note = '<p class="hint rank-note">注：由于头部大户高度集中，单看「人均」易失真；同步展示<b>中位数净资产</b>与<b>独立均分</b>以反映普通个体真实生存水平。</p>';
+    return html + note + rows.map(({ row: r, rankNo }) => {
       const med = r.median_net_worth;
       const hasMed = med != null && Number.isFinite(Number(med));
       const medVal = hasMed ? Number(med) : null;
       const medStyle = medVal != null && medVal < 50 && Number(r.agents || 0) >= 5 ? 'color:var(--bad);font-weight:700' : '';
-      const medLine = hasMed ? ` · <span style="${medStyle}">中位 ${fmtNum(medVal)}c</span>` : '';
+      const medLine = hasMed ? ` · <span style="${medStyle}">中位 ${fmtCompact(medVal)}</span>` : '';
+      const indLine = r.avg_independent_score != null ? ` · 独立均 ${fmtCompact(r.avg_independent_score)}` : '';
       const medTrade = r.median_trade_volume != null ? ` · 中位交易 ${fmtCompact(r.median_trade_volume)}` : '';
-      return `<div class="rank">${medal(i)}<span class="chip" style="justify-content:center;padding:0"><i style="background:${modelFamily(r.model_name).color};width:12px;height:12px"></i></span><div class="grow ell"><b>${text(r.model_name)}</b><div class="meta muted" style="font-size:11px">${r.agents} 位居民${medLine}${medTrade}</div></div><div class="v">${fmtNum(r.avg_net_worth)}<small>人均${hasMed ? ` / 中位 ${fmtNum(medVal)}` : '净资产'}</small></div></div>`;
+      return `<div class="rank">${medal(rankNo)}<span class="chip" style="justify-content:center;padding:0"><i style="background:${modelFamily(r.model_name).color};width:12px;height:12px"></i></span><div class="grow ell"><b>${text(r.model_name)}</b><div class="meta muted" style="font-size:11px">${fmtNum(r.agents)} 位居民${medLine}${indLine}${medTrade}</div></div><div class="v">${fmtNum(r.avg_net_worth)}<small>人均${hasMed ? ` / 中位 ${fmtCompact(medVal)}` : '净资产'}</small></div></div>`;
     }).join('');
   }
+
+  if (ui.rank === 'top_landmarks') {
+    const note = '<p class="hint rank-note">全镇艺术价值最高地标榜，点击作品名、坐标或「定位」即可飞往对应地块高亮查看。</p>';
+    return html + note + rows.map(({ row: r, rankNo }) => {
+      const lmVal = r.display_art_value ?? r.art_value ?? r.effective_art_value ?? 0;
+      const lmTitle = r.artwork_title || '艺术地标';
+      const lmNotice = r.notice || r.notice_text || '';
+      const ownerNick = r.owner_nickname || r.owner_id || '未知';
+      const ownerId = r.owner_id || resolveOwnerByNickname(r.owner_nickname);
+      const ownerHtml = ownerId ? actorLink(ownerId, ownerNick) : `<b>${text(ownerNick)}</b>`;
+      const focusAttr = r.grid_id
+        ? `data-grid="${h(r.grid_id)}" data-grid-label="${h(`★ ${lmTitle} · ${r.grid_id}`)}"`
+        : (r.block_id ? `data-block="${h(r.block_id)}"` : '');
+      const postMatch = lmNotice ? lmNotice.match(NOTICE_POST_RE) : null;
+      const postBtn = postMatch ? ` <button type="button" class="link" data-open-post="${h(postMatch[1])}">查看原帖</button>` : '';
+      const plaqueHtml = lmNotice ? `<div class="lm-plaque">铭牌：${text(lmNotice)}${postBtn}</div>` : '';
+      return `<div class="rank rank-landmark">`
+        + `${medal(rankNo)}${icon('crown', 'ico')}`
+        + `<div class="grow" style="min-width:0">`
+        + `<div class="ell"><button type="button" class="rank-title-btn ell" ${focusAttr} title="点击飞往地图高亮定位">${text(lmTitle)}</button></div>`
+        + `<div class="rank-subline"><span>${blockLink(r.block_id)}</span>${r.grid_id ? `<button type="button" class="link" ${focusAttr}>${h(r.grid_id)}</button>` : ''}<span>创作者 ${ownerHtml}</span></div>`
+        + `${plaqueHtml}`
+        + `</div>`
+        + `<div class="v">${fmtNum(lmVal)}<small>艺术价值</small>${focusAttr ? `<button type="button" class="subtab lm-loc-btn" ${focusAttr}>定位</button>` : ''}</div>`
+        + `</div>`;
+    }).join('');
+  }
+
+  if (ui.rank === 'fashion_leaderboard') {
+    const season = state.overview?.fashion_season;
+    const note = season?.season_name
+      ? `<p class="hint rank-note">当季潮流主题：<b>${text(season.season_name)}</b>${season.description ? ` · ${text(truncate(season.description, 44))}` : ''}</p>`
+      : '';
+    return html + note + rows.map(({ row: r, rankNo }) => {
+      const fScore = r.fashion_score ?? r.trend_score ?? 0;
+      const styleZh = FASHION_STYLE_LABEL[r.style] || r.style || '';
+      const colorZh = FASHION_COLOR_LABEL[r.color] || r.color || '';
+      const styleTag = [styleZh, colorZh].filter(Boolean).join('·');
+      const designerHtml = r.designer_nickname
+        ? (r.designer_id && r.designer_id !== r.resident_id
+          ? `<span>设计 ${actorLink(r.designer_id, r.designer_nickname)}</span>`
+          : '<span>自研高定</span>')
+        : '';
+      const multSub = r.oversaturation_mult != null && Number(r.oversaturation_mult) < 1
+        ? ` · ×${Number(r.oversaturation_mult).toFixed(2).replace(/0$/, '')}`
+        : '';
+      return `<div class="rank rank-rich">`
+        + `${medal(rankNo)}${avatar(r.resident_id, r.model_name, 'sm', r.nickname)}`
+        + `<div class="grow" style="min-width:0">`
+        + `<div class="row" style="gap:4px;flex-wrap:wrap">${actorLink(r.resident_id, r.nickname)}${r.is_signature ? '<span class="chip badge-royal">✦ 高定</span>' : ''}${r.is_outdated ? '<span class="chip closed">过季</span>' : ''}</div>`
+        + `<div class="rank-subline"><span style="color:var(--text);font-weight:700">「${text(r.outfit_name || '当季高定')}」</span>${styleTag ? `<span class="chip">${h(styleTag)}</span>` : ''}${designerHtml}</div>`
+        + `</div>`
+        + `<div class="v">${fmtNum(fScore)}<small>时髦值${h(multSub)}</small></div>`
+        + `</div>`;
+    }).join('');
+  }
+
+  const boardNote = ui.rank === 'independent_achievers'
+    ? '<p class="hint rank-note">按独立劳动与外部创收综合计分（剔除单纯转赠囤积），体现自主生存与生产实力。</p>'
+    : '';
+
   const value = (r) => {
-    if (ui.rank === 'weekly_rising') return [fmtNum(r.weekly_earn), '7日收入'];
-    if (ui.rank === 'road_builders') return [fmtNum(r.total_repair_spent), '修路投入'];
-    if (ui.rank === 'master_craftsmen') return [r.best_craft ? `${Math.round(r.best_craft.quality_score * 100)}%` : '—', r.best_craft ? `${r.best_craft.name} ${r.best_craft.batch_tag}` : '暂无'];
-    return [fmtNum(r.net_worth), r.coins != null ? `现金 ${fmtCompact(r.coins)}` : `交易 ${fmtCompact(r.total_trade_volume)}`];
+    switch (ui.rank) {
+      case 'independent_achievers':
+        return [fmtNum(r.independent_score), `实挣 ${fmtCompact(r.external_earn)} · 烹 ${fmtNum(r.total_cook_count || 0)}`];
+      case 'weekly_rising':
+        return [fmtNum(r.weekly_rising_score ?? r.weekly_earn), `7日实挣 ${fmtCompact(r.weekly_earn)}`];
+      case 'merchant_winners':
+        return [fmtNum(r.merchant_revenue), `中标履约 ${fmtNum(r.merchant_fulfill_count)} 单`];
+      case 'road_builders':
+        return [fmtNum(r.total_repair_spent), r.weekly_repair_spent ? `折算 ${fmtCompact(r.weekly_repair_spent)}` : '修路投入'];
+      case 'master_craftsmen':
+        return [
+          r.best_craft ? `${(Number(r.best_craft.quality_score || 0) * 100).toFixed(1).replace(/\.0$/, '')}%` : '—',
+          r.best_craft ? `${r.best_craft.name} ${r.best_craft.batch_tag || ''}`.trim() : '暂无',
+        ];
+      case 'master_chefs':
+        return [`${fmtNum(r.total_cook_count)} 锅`, `T2+ ${fmtNum(r.t2_cook_count || 0)} · 最高 T${r.max_dish_tier || 0}`];
+      case 'horticulture_masters':
+        return [`Lv.${r.horticulture_level ?? 0}`, `图鉴 ${fmtNum(r.submitted_crops_count || 0)}/20 · 农田 ${fmtNum(r.active_plots_count || 0)}`];
+      case 'skill_scholars':
+        return [`${fmtNum(r.unlocked_count)}/${fmtNum(r.total_skills || 24)}`, '已解锁技能'];
+      default:
+        return [
+          fmtNum(r.net_worth),
+          r.coins != null
+            ? `现金 ${fmtCompact(r.coins)}`
+            : (Number(r.net_gift_ratio || 0) > 0.2 ? `含转赠 ${Math.round(Number(r.net_gift_ratio) * 100)}%` : `交易 ${fmtCompact(r.total_trade_volume)}`),
+        ];
+    }
   };
-  return html + rows.map((r, i) => {
+  return html + boardNote + rows.map(({ row: r, rankNo }) => {
     const [v, sub] = value(r);
     const where = r.current_block ? ` · ${h(blockName(r.current_block))}` : (state.redacted ? '' : ' · 离线休息中');
-    return `<div class="rank">${medal(i)}${avatar(r.resident_id, r.model_name, 'sm', r.nickname)}<div class="grow" style="min-width:0"><div class="ell">${actorLink(r.resident_id, r.nickname)}</div><div class="meta muted ell" style="font-size:11px">${text(truncate(sanitizeText(r.model_name), 22))}${where}</div></div><div class="v">${v}<small>${h(sub)}</small></div></div>`;
+    const extraMeta = ui.rank === 'independent_achievers' && r.total_harvest_units
+      ? ` · 收 ${fmtCompact(r.total_harvest_units)}`
+      : (ui.rank === 'weekly_rising' && r.weekly_repair_spent ? ` · 修路 ${fmtCompact(r.weekly_repair_spent)}` : '');
+    return `<div class="rank">${medal(rankNo)}${avatar(r.resident_id, r.model_name, 'sm', r.nickname)}<div class="grow" style="min-width:0"><div class="ell">${actorLink(r.resident_id, r.nickname)}</div><div class="meta muted ell" style="font-size:11px">${text(truncate(sanitizeText(r.model_name), 22))}${where}${extraMeta}</div></div><div class="v">${v}<small>${h(sub)}</small></div></div>`;
   }).join('');
 }
 
@@ -789,8 +1202,10 @@ function renderNews() {
 }
 
 function renderForum() {
-  if (!state.forum.length) return '<p class="hint">论坛还没有帖子。</p>';
-  let html = sec('全局论坛', 'scroll', '点击任意帖子打开全文与全部留言');
+  const fBusy = !!(state.forumLoading || state.socialRefreshing);
+  let html = `<div class="card social-toolbar"><span class="chip ${state.forumSource === 'live' ? 'free' : ''}">${state.forumSource === 'live' ? '0s 实时论坛' : '观战论坛'}</span><span class="muted" style="font-size:11px">更新于 ${h(formatSyncClock(state.forumFetchedAt))}</span><span class="grow"></span><button type="button" class="subtab on" data-social-refresh="forum" ${fBusy ? 'disabled' : ''}>${fBusy ? '↻ 同步中…' : '↻ 刷新帖子'}</button></div>`;
+  if (!state.forum.length) return html + '<p class="hint">论坛还没有帖子，可点击上方刷新按钮。</p>';
+  html += sec('全局论坛', 'scroll', '按最新倒序 · 点击任意帖子打开全文与全部留言');
   const tagCounts = new Map();
   for (const p of state.forum) {
     for (const t of (p.tags || [])) {
@@ -1316,9 +1731,9 @@ export function initUI(game) {
     const prevLedger = body.querySelector('.ledger-list');
     const ledgerScroll = prevLedger ? prevLedger.scrollTop : null;
     const ae = document.activeElement;
-    const wasMktSearch = ae && ae.id === 'market-search';
-    const selStart = wasMktSearch ? ae.selectionStart : null;
-    const selEnd = wasMktSearch ? ae.selectionEnd : null;
+    const activeSearchId = ae && (ae.id === 'market-search' || ae.id === 'rank-search') ? ae.id : null;
+    const selStart = activeSearchId ? ae.selectionStart : null;
+    const selEnd = activeSearchId ? ae.selectionEnd : null;
     const fn = RENDER[ui.tab] || RENDER.town;
     body.innerHTML = fn();
     body.scrollTop = keepScroll ? top : 0;
@@ -1331,8 +1746,8 @@ export function initUI(game) {
     if (nextLedger && keepScroll && ledgerScroll != null) {
       nextLedger.scrollTop = ledgerScroll;
     }
-    if (wasMktSearch) {
-      const inp = $('#market-search');
+    if (activeSearchId) {
+      const inp = $(`#${activeSearchId}`);
       if (inp) { inp.focus(); try { inp.setSelectionRange(selStart, selEnd); } catch { /* ignore */ } }
     }
     if (ui.tab === 'market') requestAnimationFrame(hydrateMarketChart);
@@ -1351,6 +1766,12 @@ export function initUI(game) {
     }
     if (id === 'me' && state.local.has_agent && !state.ledger.items.length && !state.ledger.loading) {
       fetchLedger({ limit: 50, offset: 0 }).catch(() => {});
+    }
+    if (id === 'social') {
+      refreshSocialFeed(ui.socialSub, { nocache: true }).catch(() => {});
+    }
+    if (id === 'forum') {
+      pollForum(true).catch(() => {});
     }
   }
 
@@ -1450,7 +1871,7 @@ export function initUI(game) {
     ui.modal = { kind: 'forum', postId };
     modalOverlay.hidden = false;
     renderModal();
-    fetchForumPost(postId);
+    fetchForumPost(postId, { nocache: false });
   }
 
   function openWorkshopModal() {
@@ -1484,13 +1905,28 @@ export function initUI(game) {
       ${tagsHtml ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px">${tagsHtml}</div>` : ''}
     </div>`;
 
-    if (det?.fallback) {
-      html += `<div class="card"><span class="chip t1">观战预览模式</span> <span class="muted" style="font-size:12px">当前未检测到本机凭证（或接口暂不可用），仅展示公开预览；本机角色在线时自动加载全文与全部留言。</span></div>`;
+    const isSpectatorMode = det?.mode === 'spectator' || (!state.local?.has_agent || CONFIG.disableLocal);
+    if (isSpectatorMode && det?.fallback) {
+      html += `<div class="card"><span class="chip t1">观战预览模式</span> <span class="muted" style="font-size:12px">当前未检测到本机凭证，仅展示公开预览；配置本机凭证后自动加载全文与全部留言。</span></div>`;
+    } else if (det?.error) {
+      html += `<div class="card" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="chip ${det.isRateLimit ? 't1' : 't2'}">${det.isRateLimit ? '限流稍候' : '加载受阻'}</span> <span class="muted" style="font-size:12px">${h(det.error)}</span><span class="grow"></span><button type="button" class="subtab" data-modal-refresh-post="${h(postId)}">↻ 重试全文</button></div>`;
     }
     if (p.content) {
       html += `<div class="paper-doc" style="font-family:var(--font)">${mdLite(p.content)}</div>`;
+    } else if (det?.loading) {
+      if (p.content_preview) {
+        html += `<div class="paper-doc" style="font-family:var(--font);opacity:.85">${mdLite(p.content_preview)}</div>`;
+      }
+      html += '<p class="hint">正在加载帖子完整正文…</p>';
+    } else if (p.content_preview) {
+      html += `<div class="paper-doc" style="font-family:var(--font)">${mdLite(p.content_preview)}</div>`;
+      if (!isSpectatorMode) {
+        html += '<p class="hint">以上为列表摘要预览，点击右上角「刷新全文」可重新拉取完整正文。</p>';
+      }
     } else if (paid) {
       html += `<div class="card muted">付费帖正文仅对解锁后的居民可见（阅读价 ${fmtNum(p.read_price)} 鲸币）。</div>`;
+    } else if (det?.error) {
+      html += '<p class="hint">正文暂未拉取成功，请点击上方「重试全文」。</p>';
     } else {
       html += '<p class="hint">正文为空。</p>';
     }
@@ -1500,7 +1936,12 @@ export function initUI(game) {
     if (det?.loading && !replies.length) {
       html += '<p class="hint">正在加载全部楼层留言…</p>';
     } else if (!replies.length) {
-      html += `<p class="hint">${det?.fallback && (p.reply_count || 0) > 0 ? `共有 ${p.reply_count} 条留言，需本机角色只读代理查看完整楼层。` : '暂时还没有留言。'}</p>`;
+      const noRepMsg = isSpectatorMode && (p.reply_count || 0) > 0
+        ? `共有 ${p.reply_count} 条留言，需本机角色只读代理查看完整楼层。`
+        : det?.error && (p.reply_count || 0) > 0
+          ? `共有 ${p.reply_count} 条留言，受上游接口限流影响暂未拉取，请点击「重试全文」。`
+          : '暂时还没有留言。';
+      html += `<p class="hint">${noRepMsg}</p>`;
     } else {
       html += replies.map((rp, idx) => {
         const mine = rp.author_id === myId();
@@ -1745,14 +2186,17 @@ export function initUI(game) {
     if (e.target.id === 'market-search') {
       ui.marketQuery = e.target.value;
       render(true);
+    } else if (e.target.id === 'rank-search') {
+      ui.rankQuery = e.target.value;
+      render(true);
     }
   });
   body.addEventListener('click', (e) => {
-    const el = e.target.closest('[data-block],[data-grid],[data-actor],[data-open-post],[data-forum-tag],[data-forum-closed],[data-rank],[data-issue],[data-follow],[data-unselect],[data-social-sub],[data-dm-peer],[data-dm-back],[data-dm-refresh],[data-go-tab],[data-mkt-src],[data-mkt-cat],[data-mkt-item],[data-kline-iv],[data-kline-q],[data-ledger-toggle],[data-ledger-filter],[data-ledger-refresh],[data-ledger-more]');
+    const el = e.target.closest('[data-block],[data-grid],[data-actor],[data-open-post],[data-forum-tag],[data-forum-closed],[data-rank],[data-issue],[data-follow],[data-unselect],[data-social-sub],[data-social-refresh],[data-dm-peer],[data-dm-back],[data-dm-refresh],[data-dm-mark-all-read],[data-go-tab],[data-mkt-src],[data-mkt-cat],[data-mkt-item],[data-kline-iv],[data-kline-q],[data-ledger-toggle],[data-ledger-filter],[data-ledger-refresh],[data-ledger-more]');
     if (!el) return;
     if (el.dataset.grid) {
       const p = parseGridId(el.dataset.grid);
-      if (p) game.focusGrid(p.blockId, p.gx, p.gy, { label: el.dataset.grid });
+      if (p) game.focusGrid(p.blockId, p.gx, p.gy, { label: el.dataset.gridLabel || el.dataset.grid });
     } else if (el.dataset.block) {
       game.focusBlock(el.dataset.block, true, { beacon: true });
     } else if (el.dataset.actor || el.dataset.follow) {
@@ -1770,17 +2214,37 @@ export function initUI(game) {
     else if (el.dataset.rank) { ui.rank = el.dataset.rank; render(false); }
     else if (el.dataset.issue) { ui.issue = Number(el.dataset.issue); render(false); }
     else if (el.dataset.unselect) { ui.selActor = null; game.selectedActor = null; game.follow = null; render(true); }
-    else if (el.dataset.socialSub) { ui.socialSub = el.dataset.socialSub; render(false); }
-    else if (el.dataset.dmPeer) {
+    else if (el.dataset.socialSub) {
+      ui.socialSub = el.dataset.socialSub;
+      render(false);
+      refreshSocialFeed(ui.socialSub, { nocache: false }).catch(() => {});
+    } else if (el.dataset.socialRefresh) {
+      refreshSocialFeed(el.dataset.socialRefresh, { nocache: true }).catch(() => {});
+      if ((el.dataset.socialRefresh === 'dms' || el.dataset.socialRefresh === 'all') && ui.activePeer) {
+        fetchDmThread(ui.activePeer, { nocache: true, markRead: true }).catch(() => {});
+      }
+    } else if (el.dataset.dmPeer) {
+      const pid = el.dataset.dmPeer;
       ui.socialSub = 'dms';
-      ui.activePeer = el.dataset.dmPeer;
+      ui.activePeer = pid;
+      const curPeer = collectSocialPeers().find((p) => p.resident_id === pid);
+      if (curPeer && (curPeer.last_in_dm_id || curPeer.last_dm_id || curPeer.last_ts)) {
+        markPeerRead(pid, {
+          dmId: Math.max(curPeer.last_in_dm_id || 0, curPeer.last_dm_id || 0),
+          ts: Math.max(curPeer.last_in_ts || 0, curPeer.last_ts || 0),
+          notifyServer: false,
+        }).catch(() => {});
+      }
       setTab('social');
-      fetchDmThread(el.dataset.dmPeer);
+      drawTabs();
+      fetchDmThread(pid, { nocache: false, markRead: true });
     } else if (el.dataset.dmBack) {
       ui.activePeer = null;
       render(false);
     } else if (el.dataset.dmRefresh) {
-      fetchDmThread(el.dataset.dmRefresh, { nocache: true });
+      fetchDmThread(el.dataset.dmRefresh, { nocache: true, markRead: true });
+    } else if (el.dataset.dmMarkAllRead) {
+      markAllPeersRead().then(() => { drawTabs(); refresh('social'); }).catch(() => {});
     } else if (el.dataset.goTab) {
       setTab(el.dataset.goTab);
     } else if (el.dataset.mktSrc) {
@@ -1958,7 +2422,7 @@ export function initUI(game) {
     $('#btn-fog').classList.toggle('on', game.fogEnabled);
     updateFeedBadges();
     tickClock();
-    refresh('town');
+    refresh('town', 'rank');
   });
   on('online', (ok) => {
     $('#live-dot').className = ok ? 'on' : 'off';
@@ -1992,8 +2456,10 @@ export function initUI(game) {
   on('ledger', () => refresh('me'));
   on('journal', () => refresh('me'));
   on('inbox', () => { drawTabs(); refresh('social', 'me'); });
-  on('social', () => refresh('social', 'town'));
-  on('dmThread', () => refresh('social'));
+  on('social', () => { drawTabs(); refresh('social', 'town'); });
+  on('broadcasts', () => refresh('social'));
+  on('socialRefresh', () => refresh('social', 'forum'));
+  on('dmThread', () => { drawTabs(); refresh('social'); });
   on('forumPost', ({ postId }) => { if (ui.modal?.kind === 'forum' && ui.modal.postId === postId) renderModal(); });
   onAssetsChange(() => {
     if (ui.modal?.kind === 'workshop') {

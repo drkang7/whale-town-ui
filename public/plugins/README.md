@@ -58,11 +58,48 @@ export default {
 | `api.ui.addToolbarButton({ label, title, onClick })` | 地图左下工具栏按钮，返回 `{ setHidden(bool), setBadge(bool) }` |
 | `api.ui.toast(msg, ms?)` | 顶部轻提示 |
 | `api.ui.notify({ badge, title, desc, actions })` | 地图上方的通知卡；`actions: [{ label, primary, onClick }]`，自动附带「稍后再看」 |
-| `api.ui.openOverlay({ title, subtitle, url, onClose })` / `closeOverlay()` | 全屏 iframe：只允许 https（本机 http 例外），带 `sandbox` 和 `referrerpolicy=no-referrer`，Esc 关闭，打开时地图快捷键失效 |
+| `api.ui.openOverlay({ title, subtitle, url \| mount, onKey, onClose })` | 全屏浮层，`url` 和 `mount` 二选一，返回 `{ close(), setTitle(title, subtitle), open }`。`url`：iframe，只允许 https（本机 http 例外），带 `sandbox` 和 `referrerpolicy=no-referrer`。`mount(el, handle)`：插件自己往 `el` 里画内容，见下文「全屏浮层」 |
+| `api.ui.closeOverlay()` | 关闭本插件打开的浮层（别的插件的浮层不受影响） |
 | `api.ui.addStylesheet(href)` | 加载样式表，相对路径以插件目录为基准；只允许本站或 https |
 | `api.html` | `escape`、`text`、`actorLink(id, nick)`、`blockLink(id)`、`avatar(id, model)`、`portraitURL(id, model)`、`fmtNum`、`timeAgo` |
 | `api.map` | `focusBlock(blockId)`、`focusActor(residentId)` |
 | `api.log(...)` | 带插件前缀的 `console.info` |
+
+## 全屏浮层
+
+浮层的外框由核心统一管理，两种内容用同一套规则：
+
+- 同一时间只有一个浮层。打开新浮层时，旧浮层会先关闭（照常调用它的清理函数和 `onClose`）。
+- Esc、右上角「回到小镇」按钮、点击浮层外的深色背景都会关闭浮层。Esc 由核心在最前面拦下，插件收不到。
+- 浮层打开期间，页面其余部分不可点击、不可聚焦，地图的键盘快捷键（方向键、WASD、缩放、Esc 取消选中等）全部失效。关闭后焦点回到打开前的位置。
+
+**插件自己画内容（`mount`）**：核心给一个空的 `<div>`（`position: relative`，铺满浮层），插件往里放 DOM 或 canvas。`mount` 可以返回一个清理函数（也可以是 async 函数，返回清理函数的 promise），浮层关闭时调用，用来停掉动画、定时器、轮询等。`mount` 出错时浮层里会显示「浮层内容加载失败」，错误打到控制台。
+
+键盘用 `onKey(e)`，不要在 `window` 上自己监听：浮层打开期间，除 Esc 外的每个按键都会先交给 `onKey`，焦点不在浮层里也一样（浮层里的输入框例外，打字不会触发 `onKey`）。处理了的键请调用 `e.preventDefault()`，核心随后会阻止它继续传播。
+
+```js
+const handle = api.ui.openOverlay({
+  title: '远征直播',
+  subtitle: 'T3 深渊心腔',
+  mount(el, ov) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1280; canvas.height = 720;
+    canvas.style.cssText = 'width:100%;height:100%;object-fit:contain';
+    el.appendChild(canvas);
+    let raf = requestAnimationFrame(function draw() { /* 画一帧 */ raf = requestAnimationFrame(draw); });
+    const stop = api.poll(async () => { /* 拉数据，需要时 ov.setTitle('远征直播', '第 5 节点') */ }, 5000);
+    return () => { cancelAnimationFrame(raf); stop(); }; // 关闭时清理
+  },
+  onKey(e) {
+    if (e.key === ' ') { e.preventDefault(); /* 暂停/继续 */ }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); /* 快退/快进 */ }
+  },
+  onClose() { /* 可选：浮层已关闭 */ },
+});
+// 之后可用 handle.close() 或 api.ui.closeOverlay() 主动关闭
+```
+
+`mount` 的内容和插件其他代码一样运行在主页面里，往 DOM 里写接口返回的文本时同样要先 `api.html.escape()`。
 
 ## 检查
 

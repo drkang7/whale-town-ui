@@ -62,8 +62,15 @@ function makeApi(plugin, options, { ui, game }) {
       addToolbarButton: (b) => host.addToolbarButton(id, { ...b, onClick: guard(id, b.onClick || (() => {})) }),
       toast: (msg, ms) => ui.toast(String(msg), ms),
       notify: (n) => notify({ ...n, actions: (n?.actions || []).map((a) => ({ ...a, onClick: a.onClick && guard(id, a.onClick) })) }),
-      openOverlay: (o) => openOverlay({ ...o, onClose: o?.onClose && guard(id, o.onClose) }),
-      closeOverlay,
+      // url (iframe) or mount(el, handle) (plugin-drawn content); returns { close, setTitle, open }.
+      // mount errors are reported by overlay.js; onKey/onClose errors only reach the console.
+      openOverlay: (o) => openOverlay({
+        ...o,
+        owner: id,
+        onKey: typeof o?.onKey === 'function' ? guard(id, o.onKey) : undefined,
+        onClose: typeof o?.onClose === 'function' ? guard(id, o.onClose) : undefined,
+      }),
+      closeOverlay: () => closeOverlay(id), // only this plugin's own overlay
       addStylesheet(href) {
         const u = new URL(String(href), base);
         if (u.origin !== location.origin && u.protocol !== 'https:') throw new Error('样式表只能来自本站或 https');

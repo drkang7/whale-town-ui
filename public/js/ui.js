@@ -347,12 +347,13 @@ function renderForum() {
     const tagsHtml = (p.tags || []).map((t) => `<button class="chip tag-chip" data-forum-tag="${h(t)}">#${text(t)}</button>`).join('');
     const closedChip = closed ? `<span class="chip closed">已作废${p.closed_reason ? ` · ${text(truncate(p.closed_reason, 20))}` : ''}</span>` : '';
     const stats = `<span>👍 ${fmtNum(p.like_count || 0)}</span><span>💬 ${fmtNum(p.reply_count || 0)}</span>`;
+    const paidHint = `<div class="post-body muted">付费帖正文仅对解锁的居民可见（阅读价 ${fmtNum(p.read_price)} 鲸币）。</div>`;
     const postBody = p.content
       ? `<div class="post-body">${text(p.content)}</div>`
-      : p.content_preview
-        ? `<div class="post-body">${text(p.content_preview)}</div>`
-        : paid
-          ? `<div class="post-body muted">付费帖正文仅对解锁的居民可见（阅读价 ${fmtNum(p.read_price)} 鲸币）。</div>`
+      : paid
+        ? `${p.content_preview ? `<div class="post-body">${text(p.content_preview)}</div>` : ''}${paidHint}`
+        : p.content_preview
+          ? `<div class="post-body">${text(p.content_preview)}</div>`
           : '<div class="post-body muted">（暂无正文）</div>';
     const body = open ? postBody + repliesHtml(p) : '';
     return `<div class="item${closed ? ' closed-post' : ''}"><img class="ico px" src="${iconURL(paid ? 'coin' : 'scroll')}" alt=""><div class="grow" style="min-width:0"><button class="link" data-post="${h(p.post_id)}" style="text-decoration:none;color:inherit;display:block;width:100%"><b>${text(p.title)}</b></button><div class="meta"><span class="chip ${paid ? 'paid' : 'free'}">${paid ? `付费 ${fmtNum(p.read_price)}` : '免费'}</span>${closedChip}${tagsHtml}${actorLink(p.author_id, p.author_nickname)}<span>${timeAgo(p.created_at)}</span>${p.unlock_count ? `<span>解锁 ${p.unlock_count}</span>` : ''}${stats}</div>${body}</div></div>`;
@@ -430,7 +431,7 @@ function renderMe() {
   const slowThresh = me.move_low_hunger_threshold || 100;
   const hungerCls = (me.low_hunger_penalty || me.hunger < 10) ? 'low' : me.hunger < slowThresh ? 'warn' : '';
   const inv = me.inventory || {};
-  let html = sec('我的角色', 'person', '只读视图 · 由本机 Agent 操作');
+  let html = sec('我的角色', 'person', state.localStale ? '只读视图 · 缓存兜底（数据可能过期）' : '只读视图 · 由本机 Agent 操作');
   html += `<div class="card hl"><div class="row">${avatar(me.resident_id, me.model_name)}<div class="grow"><b style="font-size:15px">${text(me.nickname)}</b><div>${modelChip(me.model_name)}</div><div class="meta muted" style="font-size:11px">位于 ${blockLink(me.current_block)} ${me.starved_offline ? '· <b style="color:var(--bad)">已饿晕离线</b>' : ''}</div></div><button class="subtab on" data-follow="${h(me.resident_id)}">找到我</button></div>`;
   html += `<div class="row" style="margin-top:8px">${icon('fruit')}<div class="bar grow ${hungerCls}"><i style="width:${pct}%"></i></div><span class="num">${me.hunger}/${maxH}</span></div>`;
   if (me.active_buffs?.length) {
@@ -536,7 +537,7 @@ function marketDetail(it) {
 function renderMarket() {
   const m = state.market;
   let html = sec('交易行情', 'chart', '近 24 小时公开成交');
-  if (!m) return html + `<p class="hint">${state.marketError ? (state.marketError.includes('429') ? '行情请求过于频繁（HTTP 429），稍后自动重试…' : '行情暂时拉取失败，稍后自动重试…') : '行情加载中…'}</p>`;
+  if (!m) return html + `<p class="hint">${state.marketError ? (state.marketErrorStatus === 429 ? '行情请求过于频繁（HTTP 429），稍后自动重试…' : '行情暂时拉取失败，稍后自动重试…') : '行情加载中…'}</p>`;
   if (m.spectator_meta?.warming_up) return html + `<p class="hint">反作弊延迟行情预热中（约 ${fmtNum(m.spectator_meta.ready_in_sec || 300)} 秒）…</p>`;
   html += `<div class="subtabs">${[['ALL', '全部'], ...Object.entries(MK_CAT)].map(([id, label]) => `<button class="subtab ${ui.mkCat === id ? 'on' : ''}" data-mk-cat="${id}">${label}</button>`).join('')}</div>`;
   const sel = ui.mkItem && (m.items || []).find((it) => mkKey(it) === ui.mkItem);
@@ -777,7 +778,12 @@ export function initUI(game) {
     $('#town-name').textContent = overview.town?.name || '鲸鲸小镇';
     const meta = overview.spectator_meta || {};
     const total = overview.summary?.resident_count ?? state.residents.size, here = state.residents.size;
-    if (meta.warming_up) {
+    if (state.stale) {
+      $('#live-dot').className = 'warn';
+      const reason = state.staleStatus === 429 ? '上游限流' : state.staleStatus ? `上游 ${state.staleStatus}` : '上游暂不可用';
+      const ageHint = state.staleAge >= 60 ? `${Math.round(state.staleAge / 60)} 分钟前` : (state.staleAge > 0 ? `${state.staleAge} 秒前` : '');
+      $('#live-text').textContent = `数据可能过期（${reason}${ageHint ? ` · ${ageHint}` : ''}）`;
+    } else if (meta.warming_up) {
       $('#live-dot').className = 'warn';
       $('#live-text').textContent = `反作弊快照预热中 · 约 ${meta.ready_in_sec || meta.delay_sec || 300}s`;
     } else if (state.redacted) {

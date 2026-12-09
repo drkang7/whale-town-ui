@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import mimetypes
@@ -53,6 +54,11 @@ ROUTE_QUERY_PARAMS = {
     "/api/spectator/market/kline": {"town_id", "source", "item_code", "quality_tier", "interval", "limit"},
 }
 MAX_CACHE_ENTRIES = 256
+# Maximum age (seconds) a cached 200 copy may be served as a stale fallback on 429/5xx/network errors.
+STALE_MAX_AGE_SEC = 300
+# Cap Retry-After cooldowns at 120s while keeping any synchronous in-request retry wait <= 2.5s.
+MAX_RETRY_AFTER_SEC = 120.0
+MAX_SYNC_RETRY_WAIT_SEC = 2.5
 # local alias -> (upstream GET path, cache seconds). Read-only by construction.
 # Keep TTLs gentle so a spectator tab leaves ample headroom in the 45 req/min account quota.
 LOCAL_AUTHED = {
@@ -72,7 +78,7 @@ SENSITIVE_KEY_PARTS = ("token", "secret", "password", "passwd", "authorization",
 _cache: dict = {}
 _cache_lock = threading.Lock()
 _inflight: dict = {}  # key -> [threading.Event, result | None]
-_auth_cooldown_until = 0.0
+_auth_cooldowns: dict[str, float] = {}  # token_scope -> monotonic/epoch deadline
 _auth_cooldown_lock = threading.Lock()
 _certifi_ctx = None
 
@@ -135,7 +141,7 @@ def _get_certifi_context():
 
 
 def _parse_retry_after(headers, body: bytes, default_sec: float = 3.0) -> float:
-    """Extract Retry-After header or JSON/Chinese wait hint from a 429 response, clamped to [1.0, 8.0]s."""
+    """Extract Retry-After header or JSON/Chinese wait hint from a 429 response, clamped to [1.0, 120.0]s."""
     val = None
     if headers is not None:
         try:
@@ -170,27 +176,61 @@ def _parse_retry_after(headers, body: bytes, default_sec: float = 3.0) -> float:
             pass
     if val is None or not math.isfinite(val) or val <= 0:
         return float(default_sec)
-    return max(1.0, min(8.0, float(val)))
+    return max(1.0, min(MAX_RETRY_AFTER_SEC, float(val)))
 
 
-def _auth_cooldown_remaining(now: float | None = None) -> float:
+def _token_scope(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _auth_cooldown_remaining(scope: str, now: float | None = None) -> float:
     t = time.time() if now is None else now
     with _auth_cooldown_lock:
-        return max(0.0, _auth_cooldown_until - t)
+        until = _auth_cooldowns.get(scope, 0.0)
+        if until <= t:
+            _auth_cooldowns.pop(scope, None)
+            return 0.0
+        return until - t
 
 
-def _note_auth_429(retry_after: float) -> None:
-    global _auth_cooldown_until
-    until = time.time() + max(1.0, min(8.0, float(retry_after)))
+def _note_auth_429(scope: str, retry_after: float) -> None:
+    now = time.time()
+    until = now + max(1.0, min(MAX_RETRY_AFTER_SEC, float(retry_after)))
     with _auth_cooldown_lock:
-        if until > _auth_cooldown_until:
-            _auth_cooldown_until = until
+        if len(_auth_cooldowns) >= 64:
+            for k in [k for k, v in _auth_cooldowns.items() if v <= now]:
+                del _auth_cooldowns[k]
+        if until > _auth_cooldowns.get(scope, 0.0):
+            _auth_cooldowns[scope] = until
 
 
-def _clear_auth_cooldown() -> None:
-    global _auth_cooldown_until
+def _clear_auth_cooldown(scope: str | None = None) -> None:
     with _auth_cooldown_lock:
-        _auth_cooldown_until = 0.0
+        if scope is None:
+            _auth_cooldowns.clear()
+        else:
+            _auth_cooldowns.pop(scope, None)
+
+
+def _get_usable_stale(key: str, now: float | None = None):
+    t = time.time() if now is None else now
+    with _cache_lock:
+        hit = _cache.get(key)
+    if hit and (t - hit[0]) <= STALE_MAX_AGE_SEC:
+        return hit, max(0, int(t - hit[0]))
+    return None, 0
+
+
+def _cooldown_429_response(rem: float) -> tuple[int, bytes, dict]:
+    wait_ceil = max(1, math.ceil(rem))
+    body = json.dumps(
+        {
+            "error": {"code": "RATE_LIMITED", "message": f"请求过于频繁，请等待 {wait_ceil} 秒"},
+            "retry_after_sec": wait_ceil,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return 429, body, {"stale": False, "upstream_status": 429, "retry_after": rem}
 
 
 def _cache_store(key: str, status: int, body: bytes) -> None:
@@ -206,27 +246,29 @@ def _cache_store(key: str, status: int, body: bytes) -> None:
 
 def upstream_get_ex(path, query, ttl, token=None, *, allow_retry: bool = True):
     """Fetch upstream read-only GET with:
-    - stale-on-429 / stale-on-5xx / stale-on-network-error fallback
+    - bounded stale-on-429 / 5xx / network-error fallback (<= STALE_MAX_AGE_SEC)
     - single-flight coalescing for concurrent identical requests
-    - shared authenticated 429 cooldown respecting Retry-After / Chinese wait hints
-    - single bounded retry (<= 2.5s) on uncached transient 429 / 5xx
+    - per-token authenticated 429 cooldown respecting Retry-After / Chinese wait hints (<= 120s)
+    - single bounded synchronous retry (<= 2.5s) on uncached transient 429 / 5xx
     Returns (status, body, meta).
     """
-    key = f"{'auth' if token else 'pub'}:{path}?{query}"
+    scope = _token_scope(token) if token else ""
+    key = f"auth:{scope}:{path}?{query}" if token else f"pub:{path}?{query}"
     now = time.time()
     with _cache_lock:
         hit = _cache.get(key)
         if hit and now - hit[0] < ttl:
             return hit[1], hit[2], {"stale": False, "upstream_status": hit[1], "cached": True}
 
-    # During an active authenticated 429 cooldown, serve stale cache immediately without hitting upstream.
+    # During an active per-token 429 cooldown, serve usable stale cache or fail fast if cooldown > 2.5s.
     if token:
-        rem = _auth_cooldown_remaining(now)
+        rem = _auth_cooldown_remaining(scope, now)
         if rem > 0.0:
-            with _cache_lock:
-                stale = _cache.get(key)
+            stale, stale_age = _get_usable_stale(key, now)
             if stale:
-                return stale[1], stale[2], {"stale": True, "upstream_status": 429, "retry_after": rem}
+                return stale[1], stale[2], {"stale": True, "upstream_status": 429, "stale_age": stale_age, "retry_after": rem}
+            if rem > MAX_SYNC_RETRY_WAIT_SEC or not allow_retry:
+                return _cooldown_429_response(rem)
 
     # Single-flight coalescing: only one thread fetches a given uncached/expired key at a time.
     flight = None
@@ -247,10 +289,9 @@ def upstream_get_ex(path, query, ttl, token=None, *, allow_retry: bool = True):
         shared = flight[1]
         if shared is not None:
             return shared[0], shared[1], dict(shared[2])
-        with _cache_lock:
-            stale = _cache.get(key)
+        stale, stale_age = _get_usable_stale(key)
         if stale:
-            return stale[1], stale[2], {"stale": True, "upstream_status": 200}
+            return stale[1], stale[2], {"stale": True, "upstream_status": 200, "stale_age": stale_age}
         return 503, b'{"error":"INFLIGHT_TIMEOUT"}', {"stale": False, "upstream_status": 503}
 
     url = Config.upstream + path + (f"?{query}" if query else "")
@@ -288,33 +329,37 @@ def upstream_get_ex(path, query, ttl, token=None, *, allow_retry: bool = True):
     try:
         waited_for_cooldown = False
         if token:
-            rem = _auth_cooldown_remaining()
-            if rem > 0.0 and allow_retry:
-                time.sleep(min(2.5, max(0.25, rem)))
+            rem = _auth_cooldown_remaining(scope)
+            if rem > 0.0:
+                if rem > MAX_SYNC_RETRY_WAIT_SEC or not allow_retry:
+                    result = _cooldown_429_response(rem)
+                    return result
+                time.sleep(max(0.25, rem))
                 waited_for_cooldown = True
 
         status, body, resp_headers, net_err = _do_fetch()
         ra = _parse_retry_after(resp_headers, body) if status == 429 else 0.0
         if status == 429 and token:
-            _note_auth_429(ra)
+            _note_auth_429(scope, ra)
 
-        # Serve the last good cached copy on 429, 5xx, or transient network errors.
+        # Serve the last good cached copy on 429, 5xx, or transient network errors if within STALE_MAX_AGE_SEC.
         if net_err is not None or status == 429 or status >= 500:
-            with _cache_lock:
-                stale = _cache.get(key)
+            stale, stale_age = _get_usable_stale(key)
             if stale:
-                result = (stale[1], stale[2], {"stale": True, "upstream_status": status or 502, "retry_after": ra})
+                result = (stale[1], stale[2], {"stale": True, "upstream_status": status or 502, "stale_age": stale_age, "retry_after": ra})
                 return result
 
-            # No cached copy yet: 1 brief bounded retry on transient 429 / 5xx / network error.
-            if allow_retry and not waited_for_cooldown and (net_err is not None or status in (429, 502, 503, 504)):
-                wait_s = min(2.5, max(1.0, ra)) if status == 429 else 1.0
-                time.sleep(wait_s)
+            # No usable cached copy: 1 brief bounded retry if wait <= MAX_SYNC_RETRY_WAIT_SEC.
+            can_retry_429 = status == 429 and ra <= MAX_SYNC_RETRY_WAIT_SEC
+            can_retry_transient = net_err is not None or status in (502, 503, 504)
+            if allow_retry and not waited_for_cooldown and (can_retry_429 or can_retry_transient):
+                wait_s = max(1.0, ra) if can_retry_429 else 1.0
+                time.sleep(min(MAX_SYNC_RETRY_WAIT_SEC, wait_s))
                 status, body, resp_headers, net_err = _do_fetch()
                 if status == 429:
                     ra = _parse_retry_after(resp_headers, body)
                     if token:
-                        _note_auth_429(ra)
+                        _note_auth_429(scope, ra)
 
         if net_err is not None:
             result = (502, json.dumps({"error": "UPSTREAM_UNREACHABLE", "detail": str(net_err)}).encode("utf-8"), {
@@ -330,7 +375,7 @@ def upstream_get_ex(path, query, ttl, token=None, *, allow_retry: bool = True):
                 pass
         if status == 200:
             if token:
-                _clear_auth_cooldown()
+                _clear_auth_cooldown(scope)
             _cache_store(key, status, body)
             result = (status, body, {"stale": False, "upstream_status": 200})
         else:
@@ -398,6 +443,8 @@ class Handler(BaseHTTPRequestHandler):
             extra["X-Stale-Fallback"] = "1"
             if meta.get("upstream_status"):
                 extra["X-Upstream-Status"] = str(meta["upstream_status"])
+            if meta.get("stale_age") is not None:
+                extra["X-Stale-Age"] = str(max(0, int(meta["stale_age"])))
         if status == 429 and meta.get("retry_after"):
             extra["Retry-After"] = str(max(1, math.ceil(float(meta["retry_after"]))))
         self._send(status, body, "application/json; charset=utf-8", extra_headers=extra or None)

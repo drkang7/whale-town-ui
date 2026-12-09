@@ -49,53 +49,67 @@ export const state = {
   myOrders: [],
   journal: [],
   online: true,
+  stale: false,
+  staleStatus: 0,
+  staleAge: 0,
+  localStale: false,
   lastSync: 0,
   market: null, // /api/spectator/market/summary (only fetched while the market tab is open)
   marketAt: 0,
   marketError: null,
+  marketErrorStatus: 0,
 };
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let authCooldownUntil = 0;
+const authCooldowns = new Map(); // resident_id (or 'default') -> epoch ms
+const authScope = () => state.local?.resident_id || 'default';
+const authCooldownRemainingMs = () => Math.max(0, (authCooldowns.get(authScope()) || 0) - Date.now());
+
+function noteAuthCooldown(retryAfterSec) {
+  const scope = authScope();
+  const until = Date.now() + Math.min(120, Math.max(1, Number(retryAfterSec) || 3)) * 1000;
+  if (until > (authCooldowns.get(scope) || 0)) authCooldowns.set(scope, until);
+}
 
 function parseRetryAfter(res, data) {
   const hdr = Number(res.headers?.get?.('Retry-After'));
-  if (Number.isFinite(hdr) && hdr > 0) return Math.min(30, hdr);
+  if (Number.isFinite(hdr) && hdr > 0) return Math.min(120, hdr);
   const e = data?.error;
   const raw = data?.retry_after_sec ?? data?.retry_after ?? (e && typeof e === 'object' ? (e.retry_after_sec ?? e.retry_after) : null);
   const n = Number(raw);
-  if (Number.isFinite(n) && n > 0) return Math.min(30, n);
+  if (Number.isFinite(n) && n > 0) return Math.min(120, n);
   const msg = typeof e === 'string' ? e : (e?.message || data?.message || '');
   const m = String(msg).match(/请等待\s*(\d+(?:\.\d+)?)\s*秒/);
-  if (m) return Math.min(30, Number(m[1]));
+  if (m) return Math.min(120, Number(m[1]));
   return 0;
 }
 
-async function getJSON(path, { retry429 = 0, trackAuthCooldown = false } = {}) {
+async function fetchJSON(path, { trackAuthCooldown = false } = {}) {
   const isLocalAuth = trackAuthCooldown || (path.startsWith('/local/') && !path.startsWith('/local/status') && !path.startsWith('/local/journal'));
-  for (let attempt = 0; ; attempt++) {
-    const res = await fetch(path, {
-      headers: { Accept: 'application/json' },
-      cache: CONFIG.fetchCache || 'no-store',
-    });
-    if (res.ok) return res.json();
-    const data = await res.json().catch(() => ({}));
-    const retryAfter = res.status === 429 ? (parseRetryAfter(res, data) || 3) : 0;
-    if (res.status === 429 && isLocalAuth) {
-      authCooldownUntil = Math.max(authCooldownUntil, Date.now() + retryAfter * 1000);
-    }
-    if (res.status === 429 && attempt < retry429) {
-      await sleep(Math.min(2500, Math.max(800, retryAfter * 1000)));
-      continue;
-    }
-    const e = data?.error;
-    const detail = typeof e === 'string' ? e : (e?.message || e?.code || '');
-    const err = new Error(detail ? `${path} -> HTTP ${res.status} (${detail})` : `${path} -> HTTP ${res.status}`);
-    err.status = res.status;
-    err.code = typeof e === 'string' ? e : (e?.code || '');
-    if (retryAfter) err.retryAfter = retryAfter;
-    throw err;
+  const res = await fetch(path, {
+    headers: { Accept: 'application/json' },
+    cache: CONFIG.fetchCache || 'no-store',
+  });
+  if (res.ok) {
+    const stale = res.headers?.get?.('X-Stale-Fallback') === '1';
+    const upstreamStatus = Number(res.headers?.get?.('X-Upstream-Status')) || res.status;
+    const staleAge = Math.max(0, Number(res.headers?.get?.('X-Stale-Age')) || 0);
+    const data = await res.json();
+    return { data, stale, upstreamStatus, staleAge };
   }
+  const data = await res.json().catch(() => ({}));
+  const retryAfter = res.status === 429 ? (parseRetryAfter(res, data) || 3) : 0;
+  if (res.status === 429 && isLocalAuth) noteAuthCooldown(retryAfter);
+  const e = data?.error;
+  const detail = typeof e === 'string' ? e : (e?.message || e?.code || '');
+  const err = new Error(detail ? `${path} -> HTTP ${res.status} (${detail})` : `${path} -> HTTP ${res.status}`);
+  err.status = res.status;
+  err.code = typeof e === 'string' ? e : (e?.code || '');
+  if (retryAfter) err.retryAfter = retryAfter;
+  throw err;
+}
+
+async function getJSON(path, opts) {
+  return (await fetchJSON(path, opts)).data;
 }
 
 let seenEventId = 0;
@@ -103,7 +117,7 @@ let firstEvents = true;
 let journalCursor = 0;
 
 async function pollOverview() {
-  const ov = await getJSON(spectatorUrl('overview'));
+  const { data: ov, stale, upstreamStatus, staleAge } = await fetchJSON(spectatorUrl('overview'));
   if (!ov || !Array.isArray(ov.blocks)) throw new Error('bad overview');
   const meta = ov.spectator_meta || null;
   const hasLists = ov.blocks.some((b) => Array.isArray(b.residents));
@@ -128,9 +142,14 @@ async function pollOverview() {
   state.spectatorMeta = meta;
   state.redacted = redacted;
   state.residents = next;
-  state.lastSync = Date.now();
-  setOnline(true);
-  emit('overview', { overview: ov, moved, arrived, left });
+  state.stale = stale;
+  state.staleStatus = stale ? upstreamStatus : 0;
+  state.staleAge = stale ? staleAge : 0;
+  if (!stale) {
+    state.lastSync = Date.now();
+    setOnline(true);
+  }
+  emit('overview', { overview: ov, moved, arrived, left, stale });
 }
 
 // A town-wide announcement is delivered once per block; show it once.
@@ -193,12 +212,13 @@ async function pollForum() {
 
 async function pollLocal() {
   if (!state.local.has_agent) return;
-  const me = await getJSON('/local/me');
+  const { data: me, stale } = await fetchJSON('/local/me');
   const prevBlock = state.me?.current_block;
   state.me = me;
+  state.localStale = stale;
   if (me.starved_offline && state.localBlock) { state.localBlock = null; emit('localBlock', null); }
   emit('me', me);
-  if (prevBlock && me.current_block && prevBlock !== me.current_block) {
+  if (!stale && prevBlock && me.current_block && prevBlock !== me.current_block) {
     pollLocalBlock().catch(() => {});
   }
 }
@@ -254,9 +274,12 @@ function loop(fn, everyMs, { critical = false, slowable = true, localAuth = fals
   const tick = async () => {
     if (stopped || busy) return;
     if (document.hidden && (CONFIG.pauseWhenHidden || !critical)) { schedule(delay()); return; }
-    if (localAuth && Date.now() < authCooldownUntil) {
-      schedule(Math.max(1000, authCooldownUntil - Date.now() + 250));
-      return;
+    if (localAuth) {
+      const rem = authCooldownRemainingMs();
+      if (rem > 0) {
+        schedule(Math.max(1000, rem + 250));
+        return;
+      }
     }
     busy = true;
     let waitMs = 0;
@@ -312,9 +335,11 @@ async function pollMarket(force = false) {
   try {
     state.market = await getJSON(marketUrl('summary'));
     state.marketError = null;
+    state.marketErrorStatus = 0;
     state.marketAt = Date.now();
   } catch (err) {
     state.marketError = err.message;
+    state.marketErrorStatus = Number(err?.status) || 0;
     throw err;
   } finally {
     emit('market', state.market);
@@ -334,7 +359,7 @@ export async function loadKline(code, tier, interval) {
   if (hit && Date.now() - hit.at < 60000) return hit.data;
   const qs = new URLSearchParams({ item_code: code, interval, limit: '120' });
   if (tier && tier !== 'ALL') qs.set('quality_tier', tier);
-  const data = await getJSON(marketUrl('kline', qs.toString()), { retry429: 1 });
+  const data = await getJSON(marketUrl('kline', qs.toString()));
   klineCache.set(key, { at: Date.now(), data });
   if (klineCache.size > 40) klineCache.delete(klineCache.keys().next().value);
   return data;
@@ -342,7 +367,7 @@ export async function loadKline(code, tier, interval) {
 
 // Replies to a forum post, read through the local agent (server.py /local/forum-replies).
 export async function loadForumReplies(postId) {
-  const data = await getJSON(`/local/forum-replies?id=${encodeURIComponent(postId)}`, { retry429: 1, trackAuthCooldown: true });
+  const data = await getJSON(`/local/forum-replies?id=${encodeURIComponent(postId)}`, { trackAuthCooldown: true });
   return Array.isArray(data) ? data : (data.replies || data.items || []);
 }
 

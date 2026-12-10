@@ -251,6 +251,9 @@ body.no-hotbar #dialogue { bottom: calc(16px + var(--sab)); }
 .plugin-overlay .po-sub { font-size: 12px; }
 .plugin-overlay .po-close { height: 28px; font-size: 12px; padding: 0 10px; }
 .plugin-overlay .po-frame { flex: 1; width: 100%; border: 2px solid var(--ink); background: #09101f; }
+/* mount overlays: the plugin draws into this box (position: relative, so it can stack layers) */
+.plugin-overlay .po-content { flex: 1; min-height: 0; width: 100%; position: relative; overflow: hidden; border: 2px solid var(--ink); background: #09101f; color: #f3ead6; outline: none; }
+.plugin-overlay .po-error { margin: 0; padding: 16px; font-size: 13px; color: #ffd6c9; }
 
 @media (max-width: 860px) {
   :root { --panel-w: min(404px, 100vw); }
